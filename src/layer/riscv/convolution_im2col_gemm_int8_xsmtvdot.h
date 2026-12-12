@@ -144,7 +144,7 @@ static void convolution_gemm_transB_packed_tile_int8(const Mat& AT_tile, const M
     int ii = 0;
     for (; ii + 7 < max_ii_padded; ii += 8)
     {
-        int* outptr0 = (int*)top_blob + (i + ii) * out_hstep + j * out_elempack;
+        int* outptr0 = (int*)top_blob + (i + ii) * out_hstep + (size_t)j * out_elempack;
         const signed char* pB = pBT;
 
         const int outch = std::min(8, max_ii - ii);
@@ -350,7 +350,7 @@ static void convolution_gemm_transB_packed_tile_int8(const Mat& AT_tile, const M
     }
     for (; ii + 3 < max_ii_padded; ii += 4)
     {
-        int* outptr0 = (int*)top_blob + (i + ii) * out_hstep + j * out_elempack;
+        int* outptr0 = (int*)top_blob + (i + ii) * out_hstep + (size_t)j * out_elempack;
         const signed char* pB = pBT;
 
         const int outch = std::min(4, max_ii - ii);
@@ -520,7 +520,7 @@ static void convolution_im2col_gemm_get_optimal_tile_mnk_int8(int M, int N, int 
 {
     // solve K
     {
-        // keep complete pack32 channels in each k tile
+        // target 2048 weights per output channel and keep pack32 channels intact
         const int align = 32 * maxk;
         TILE_K = std::max(1, 2048 / align) * align;
         const int nn_K = (K + TILE_K - 1) / TILE_K;
@@ -789,7 +789,7 @@ static void convolution_im2col_input_tile_int8(const Mat& bottom_blob, Mat& B, i
         int x = 0;
         while (x < size)
         {
-            const int vl = std::min(size - x, outw - dx);
+            const size_t vl = std::min(size - x, outw - dx);
             const size_t offset = (size_t)dy * stride_h * w + dx * stride_w;
 
             int q = q_start;
@@ -804,7 +804,7 @@ static void convolution_im2col_input_tile_int8(const Mat& bottom_blob, Mat& B, i
                         const signed char* sptr = img + (offset + (size_t)u * dilation_h * w) * 32;
                         for (int v = 0; v < kernel_w; v++)
                         {
-                            const size_t vl0 = std::min(vl, 8);
+                            const size_t vl0 = std::min(vl, (size_t)8);
                             vint64m2x4_t _p0;
                             if (stride_w == 1)
                                 _p0 = __riscv_vlseg4e64_v_i64m2x4((const int64_t*)sptr, vl0);
@@ -893,7 +893,7 @@ static void convolution_im2col_input_tile_int8(const Mat& bottom_blob, Mat& B, i
                 signed char* ptr = pp + (q - q_start) / 8 * maxk * 16 * 8 + x * 8 + q % 8;
                 for (int u = 0; u < kernel_h; u++)
                 {
-                    const signed char* sptr = img + (offset + u * dilation_h * w) * elempack + q % elempack;
+                    const signed char* sptr = img + (offset + (size_t)u * dilation_h * w) * elempack + q % elempack;
                     for (int v = 0; v < kernel_w; v++)
                     {
                         vint8m1_t _p;
@@ -929,7 +929,7 @@ static void convolution_im2col_input_tile_int8(const Mat& bottom_blob, Mat& B, i
         int x = 0;
         while (x < size)
         {
-            const int vl = std::min(size - x, outw - dx);
+            const size_t vl = std::min(size - x, outw - dx);
             const size_t offset = (size_t)dy * stride_h * w + dx * stride_w;
 
             int q = q_start;
@@ -1018,7 +1018,7 @@ static void convolution_im2col_input_tile_int8(const Mat& bottom_blob, Mat& B, i
                 signed char* ptr = pp + (q - q_start) / 8 * maxk * 8 * 8 + x * 8 + q % 8;
                 for (int u = 0; u < kernel_h; u++)
                 {
-                    const signed char* sptr = img + (offset + u * dilation_h * w) * elempack + q % elempack;
+                    const signed char* sptr = img + (offset + (size_t)u * dilation_h * w) * elempack + q % elempack;
                     for (int v = 0; v < kernel_w; v++)
                     {
                         vint8m1_t _p;
@@ -1054,7 +1054,7 @@ static void convolution_im2col_input_tile_int8(const Mat& bottom_blob, Mat& B, i
         int x = 0;
         while (x < size)
         {
-            const int vl = std::min(size - x, outw - dx);
+            const size_t vl = std::min(size - x, outw - dx);
             const size_t offset = (size_t)dy * stride_h * w + dx * stride_w;
 
             int q = q_start;
@@ -1143,7 +1143,7 @@ static void convolution_im2col_input_tile_int8(const Mat& bottom_blob, Mat& B, i
                 signed char* ptr = pp + (q - q_start) / 8 * maxk * 4 * 8 + x * 8 + q % 8;
                 for (int u = 0; u < kernel_h; u++)
                 {
-                    const signed char* sptr = img + (offset + u * dilation_h * w) * elempack + q % elempack;
+                    const signed char* sptr = img + (offset + (size_t)u * dilation_h * w) * elempack + q % elempack;
                     for (int v = 0; v < kernel_w; v++)
                     {
                         vint8m1_t _p;
@@ -1217,9 +1217,9 @@ static int convolution_im2col_gemm_int8(const Mat& bottom_blob, Mat& top_blob, c
     const int nn_K = (K + TILE_K - 1) / TILE_K;
 
     // share each im2col tile across output channels
-    const bool need_topT = nn_K > 1 && (top_blob.elempack != 8 || N % 4 != 0);
+    const bool use_topT = nn_K > 1 && (top_blob.elempack != 8 || N % 4 != 0);
     int nn_Mgroup = std::min(nn_M, (nT + nn_N - 1) / nn_N);
-    if (need_topT)
+    if (use_topT)
     {
         // limit the partial sums per thread
         const size_t l2_cache_size = std::max(16384, (int)get_cpu_level2_cache_size());
@@ -1237,7 +1237,7 @@ static int convolution_im2col_gemm_int8(const Mat& bottom_blob, Mat& top_blob, c
         return -100;
 
     Mat topT_tileX;
-    if (need_topT)
+    if (use_topT)
     {
         const int nn_M_per_group = (nn_M + nn_Mgroup - 1) / nn_Mgroup;
         topT_tileX.create(TILE_M * TILE_N, nn_M_per_group, num_threads, (size_t)4u, 1, opt.workspace_allocator);
@@ -1269,7 +1269,7 @@ static int convolution_im2col_gemm_int8(const Mat& bottom_blob, Mat& top_blob, c
                 const int max_ii = std::min(M - i, TILE_M);
                 const Mat AT_tile = AT.channel(ppi).row_range(ppk, 1);
                 Mat topT_tile;
-                if (need_topT)
+                if (use_topT)
                     topT_tile = topT_tileX.channel(tid).row_range(ppi - ppi_start, 1);
 
                 const bool k_end = ppk + 1 == nn_K;
