@@ -26,7 +26,6 @@ public:
 protected:
 #if NCNN_WEIGHT_QUANT
     int create_pipeline_weight_quantized(const Option& opt);
-    int create_pipeline_weight_quantized_cm(const Option& opt, std::vector<vk_specialization_type>& specializations);
     int upload_model_weight_quantized(VkTransfer& cmd, const Option& opt);
     int create_pipeline_wq_int8(const Option& opt, bool fuse_convrot_quantize);
     int forward_weight_quantized(const std::vector<VkMat>& bottom_blobs, std::vector<VkMat>& top_blobs, VkCompute& cmd, const Option& opt) const;
@@ -58,8 +57,6 @@ public:
     Pipeline* pipeline_gemm_convrot_rotate;
     Pipeline* pipeline_gemm_quantize_A_wq_int8;
     Pipeline* pipeline_gemm_wq_int8;
-    int coopmat_M_wq;
-    int coopmat_N_wq;
 #endif // NCNN_WEIGHT_QUANT
 
     // bf16 cooperative matrix emulation

@@ -180,8 +180,6 @@ Gemm_vulkan::Gemm_vulkan()
     pipeline_gemm_convrot_rotate = 0;
     pipeline_gemm_quantize_A_wq_int8 = 0;
     pipeline_gemm_wq_int8 = 0;
-    coopmat_M_wq = 0;
-    coopmat_N_wq = 0;
 #endif
     pipeline_gemm_pack_A_bf16s = 0;
     pipeline_gemm_pack_B_bf16s = 0;
@@ -1145,8 +1143,6 @@ int Gemm_vulkan::destroy_pipeline(const Option& /*opt*/)
 
     delete pipeline_gemm_wq_int8;
     pipeline_gemm_wq_int8 = 0;
-    coopmat_M_wq = 0;
-    coopmat_N_wq = 0;
 #endif // NCNN_WEIGHT_QUANT
 
     delete pipeline_gemm_pack_A_bf16s;
@@ -1617,30 +1613,6 @@ int Gemm_vulkan::create_pipeline_weight_quantized(const Option& opt)
             return ret;
     }
 
-    if (!pipeline_gemm_wq_int8)
-    {
-        std::vector<vk_specialization_type> specializations(6);
-        specializations[0].f = alpha;
-        specializations[1].f = beta;
-        specializations[2].i = weight_int8_rotation ? 0 : transA;
-        specializations[3].i = output_transpose;
-        specializations[4].i = weight_bits;
-        specializations[5].i = (weight_block_quantize || quantize_term == 900) ? weight_block_size : 0;
-
-        pipeline_gemm_weight_quantized = new Pipeline(vkdev);
-        pipeline_gemm_weight_quantized->set_local_size_xyz(8, 8, 1);
-        Option opt_tile = opt_wq;
-        if (pipeline_gemm_weight_quantized->local_size_x() != 8 || pipeline_gemm_weight_quantized->local_size_y() != 8)
-            opt_tile.use_shader_local_memory = false;
-        int ret = pipeline_gemm_weight_quantized->create(LayerShaderType::gemm_weight_quantized, opt_tile, specializations);
-        if (ret != 0)
-            return ret;
-
-        ret = create_pipeline_weight_quantized_cm(opt_wq, specializations);
-        if (ret != 0)
-            return ret;
-    }
-
     if (weight_int8_rotation && (!pipeline_gemm_wq_int8 || !fuse_convrot_quantize))
     {
         if ((size_t)weight_int8_rotation * sizeof(float) > vkdev->info.max_shared_memory_size())
@@ -1654,62 +1626,76 @@ int Gemm_vulkan::create_pipeline_weight_quantized(const Option& opt)
         rotate_specializations[1].i = transA;
         rotate_specializations[2].i = pipeline_gemm_convrot_rotate->local_size_x();
 
-        return pipeline_gemm_convrot_rotate->create(LayerShaderType::gemm_convrot_rotate, opt_wq, rotate_specializations);
+        int ret = pipeline_gemm_convrot_rotate->create(LayerShaderType::gemm_convrot_rotate, opt_wq, rotate_specializations);
+        if (ret != 0)
+            return ret;
     }
 
-    return 0;
-}
+    if (pipeline_gemm_wq_int8)
+        return 0;
 
-int Gemm_vulkan::create_pipeline_weight_quantized_cm(const Option& opt, std::vector<vk_specialization_type>& specializations)
-{
-    if (!opt.use_cooperative_matrix || !vkdev->info.support_VK_KHR_cooperative_matrix()
+    std::vector<vk_specialization_type> specializations(6);
+    specializations[0].f = alpha;
+    specializations[1].f = beta;
+    specializations[2].i = weight_int8_rotation ? 0 : transA;
+    specializations[3].i = output_transpose;
+    specializations[4].i = weight_bits;
+    specializations[5].i = (weight_block_quantize || quantize_term == 900) ? weight_block_size : 0;
+
+    pipeline_gemm_weight_quantized = new Pipeline(vkdev);
+    pipeline_gemm_weight_quantized->set_local_size_xyz(8, 8, 1);
+    Option opt_tile = opt_wq;
+    if (pipeline_gemm_weight_quantized->local_size_x() != 8 || pipeline_gemm_weight_quantized->local_size_y() != 8)
+        opt_tile.use_shader_local_memory = false;
+    int ret = pipeline_gemm_weight_quantized->create(LayerShaderType::gemm_weight_quantized, opt_tile, specializations);
+    if (ret != 0)
+        return ret;
+
+    if (!opt_wq.use_cooperative_matrix || !vkdev->info.support_VK_KHR_cooperative_matrix()
             || vkdev->info.vendor_id() == 0x5143
-            || (vkdev->info.type() == 3 && !opt.use_shader_local_memory)
+            || (vkdev->info.type() == 3 && !opt_wq.use_shader_local_memory)
             || (constantM != 0 && constantM < 8))
         return 0;
 
-    const bool use_bf16 = opt.use_bf16_storage;
+    const bool use_bf16 = opt_wq.use_bf16_storage;
     if (use_bf16 ? !vkdev->info.support_bf16_cooperative_matrix()
-            : !opt.use_fp16_storage || !vkdev->info.support_fp16_arithmetic() || !vkdev->info.support_cooperative_matrix())
+            : !opt_wq.use_fp16_storage || !vkdev->info.support_fp16_arithmetic() || !vkdev->info.support_cooperative_matrix())
         return 0;
 
     const VkComponentTypeKHR type = use_bf16 ? VK_COMPONENT_TYPE_BFLOAT16_KHR : VK_COMPONENT_TYPE_FLOAT16_KHR;
     const int M = constantM ? constantM : 1024;
-    int TM, TN, TK, subgroup_size;
-    vkdev->info.get_optimal_cooperative_matrix_mnk(M, constantN, constantK, type, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, TM, TN, TK, subgroup_size);
+    vkdev->info.get_optimal_cooperative_matrix_mnk(M, constantN, constantK, type, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR,
+            coopmat_M, coopmat_N, coopmat_K, coopmat_subgroup_size);
 
-    if (TM <= 0 || TN <= 0 || TK <= 0 || TN % 8 != 0 || TK % 8 != 0 || subgroup_size <= 0
-            || (uint32_t)subgroup_size > vkdev->info.max_workgroup_size_x()
-            || (uint32_t)subgroup_size > vkdev->info.max_workgroup_invocations())
+    if (coopmat_M <= 0 || coopmat_N <= 0 || coopmat_K <= 0 || coopmat_N % 8 != 0 || coopmat_K % 8 != 0 || coopmat_subgroup_size <= 0
+            || (uint32_t)coopmat_subgroup_size > vkdev->info.max_workgroup_size_x()
+            || (uint32_t)coopmat_subgroup_size > vkdev->info.max_workgroup_invocations())
         return 0;
 
-    int UNROLL_M = std::min((M - 1) / TM + 1, 2);
-    int UNROLL_N = std::min((constantN - 1) / TN + 1, 2);
-    const size_t shared_out = (size_t)TM * TN * sizeof(float);
+    UNROLL_SG_M = std::min((M - 1) / coopmat_M + 1, 2);
+    UNROLL_SG_N = std::min((constantN - 1) / coopmat_N + 1, 2);
+    const size_t shared_out = (size_t)coopmat_M * coopmat_N * sizeof(float);
     const size_t max_shared = vkdev->info.max_shared_memory_size();
-    if ((size_t)(TM * UNROLL_M + TN * UNROLL_N) * TK * 2 + shared_out > max_shared)
+    if ((size_t)(coopmat_M * UNROLL_SG_M + coopmat_N * UNROLL_SG_N) * coopmat_K * 2 + shared_out > max_shared)
     {
-        UNROLL_M = 1;
-        UNROLL_N = 1;
-        if ((size_t)(TM + TN) * TK * 2 + shared_out > max_shared)
+        UNROLL_SG_M = 1;
+        UNROLL_SG_N = 1;
+        if ((size_t)(coopmat_M + coopmat_N) * coopmat_K * 2 + shared_out > max_shared)
             return 0;
     }
 
-    coopmat_M_wq = TM * UNROLL_M;
-    coopmat_N_wq = TN * UNROLL_N;
-
     specializations.resize(12);
-    specializations[6].i = TM;
-    specializations[7].i = TN;
-    specializations[8].i = TK;
-    specializations[9].i = subgroup_size;
-    specializations[10].i = UNROLL_M;
-    specializations[11].i = UNROLL_N;
+    specializations[6].i = coopmat_M;
+    specializations[7].i = coopmat_N;
+    specializations[8].i = coopmat_K;
+    specializations[9].i = coopmat_subgroup_size;
+    specializations[10].i = UNROLL_SG_M;
+    specializations[11].i = UNROLL_SG_N;
 
     pipeline_gemm_weight_quantized_cm = new Pipeline(vkdev);
-    pipeline_gemm_weight_quantized_cm->set_subgroup_size(subgroup_size);
-    pipeline_gemm_weight_quantized_cm->set_local_size_xyz(subgroup_size, 1, 1);
-    return pipeline_gemm_weight_quantized_cm->create(LayerShaderType::gemm_weight_quantized_cm, opt, specializations);
+    pipeline_gemm_weight_quantized_cm->set_subgroup_size(coopmat_subgroup_size);
+    pipeline_gemm_weight_quantized_cm->set_local_size_xyz(coopmat_subgroup_size, 1, 1);
+    return pipeline_gemm_weight_quantized_cm->create(LayerShaderType::gemm_weight_quantized_cm, opt_wq, specializations);
 }
 
 int Gemm_vulkan::create_pipeline_wq_int8(const Option& opt, bool fuse_convrot_quantize)
@@ -2008,7 +1994,9 @@ int Gemm_vulkan::forward_weight_quantized(const std::vector<VkMat>& bottom_blobs
     }
     else
     {
-        const bool use_cm = pipeline_gemm_weight_quantized_cm && M >= coopmat_M_wq;
+        const int block_m = coopmat_M * UNROLL_SG_M;
+        const int block_n = coopmat_N * UNROLL_SG_N;
+        const bool use_cm = pipeline_gemm_weight_quantized_cm && M >= block_m;
         const Pipeline* pipeline = use_cm ? pipeline_gemm_weight_quantized_cm : pipeline_gemm_weight_quantized;
 
         std::vector<VkMat> bindings(use_cm ? 5 : 7);
@@ -2033,7 +2021,7 @@ int Gemm_vulkan::forward_weight_quantized(const std::vector<VkMat>& bottom_blobs
         constants[8].i = out.elempack;
 
         VkMat dispatcher;
-        dispatcher.h = use_cm ? (M - 1) / coopmat_M_wq + 1 : (M - 1) / 4 + 1;
+        dispatcher.h = use_cm ? (M - 1) / block_m + 1 : (M - 1) / 4 + 1;
         dispatcher.c = 1;
         for (int i = 0; i < (int)B_data_packed_gpu.size(); i++)
         {
@@ -2042,7 +2030,7 @@ int Gemm_vulkan::forward_weight_quantized(const std::vector<VkMat>& bottom_blobs
             bindings[2] = B_data_descales_gpu[i];
             constants[9].i = i * B_data_packed_gpu[0].h;
             constants[10].i = B.h;
-            dispatcher.w = (B.h - 1) / (use_cm ? coopmat_N_wq : 4) + 1;
+            dispatcher.w = (B.h - 1) / (use_cm ? block_n : 4) + 1;
             if (use_cm)
                 dispatcher.w *= pipeline->local_size_x();
 
