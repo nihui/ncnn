@@ -77,19 +77,6 @@ static inline int float2int_weight(float v, int weight_bits)
     return static_cast<int>(roundf(std::max(-(float)qmax, std::min((float)qmax, v))));
 }
 
-static inline void pack_signed_weight(unsigned char* ptr, int k, int weight_bits, int q)
-{
-    const unsigned int mask = (1u << weight_bits) - 1u;
-    const uint64_t bit_offset = (uint64_t)k * weight_bits;
-    const size_t byte_offset = (size_t)(bit_offset / 8);
-    const int shift = (int)(bit_offset % 8);
-    const unsigned int v = ((unsigned int)q & mask) << shift;
-
-    ptr[byte_offset] |= (unsigned char)v;
-    if (shift + weight_bits > 8)
-        ptr[byte_offset + 1] |= (unsigned char)(v >> 8);
-}
-
 static inline const char* gemm_name(const ncnn::Gemm* gemm)
 {
 #if NCNN_STRING
@@ -272,10 +259,48 @@ static inline void pack_weight_data_row(const float* ptr, int K, int block_count
         const int max_kk = std::min(block_size, K - k0);
         const float scale = scale_ptr[b];
 
-        for (int k = 0; k < max_kk; k++)
+        const float* p = ptr + k0;
+        int k = 0;
+        if (weight_bits == 4)
         {
-            const int q = float2int_weight(ptr[k0 + k] * scale, weight_bits);
-            pack_signed_weight(qptr, k0 + k, weight_bits, q);
+            for (; k + 1 < max_kk; k += 2)
+            {
+                const int q0 = float2int_weight(p[k] * scale, 4);
+                const int q1 = float2int_weight(p[k + 1] * scale, 4);
+                *qptr++ = (unsigned char)((q0 & 15) | ((q1 & 15) << 4));
+            }
+            if (k < max_kk)
+                *qptr++ = (unsigned char)(float2int_weight(p[k] * scale, 4) & 15);
+        }
+        else if (weight_bits == 6)
+        {
+            for (; k + 3 < max_kk; k += 4)
+            {
+                const int q0 = float2int_weight(p[k] * scale, 6) & 63;
+                const int q1 = float2int_weight(p[k + 1] * scale, 6) & 63;
+                const int q2 = float2int_weight(p[k + 2] * scale, 6) & 63;
+                const int q3 = float2int_weight(p[k + 3] * scale, 6) & 63;
+                qptr[0] = (unsigned char)(q0 | (q1 << 6));
+                qptr[1] = (unsigned char)((q1 >> 2) | (q2 << 4));
+                qptr[2] = (unsigned char)((q2 >> 4) | (q3 << 2));
+                qptr += 3;
+            }
+            if (k < max_kk)
+            {
+                const int q0 = float2int_weight(p[k] * scale, 6) & 63;
+                const int q1 = k + 1 < max_kk ? float2int_weight(p[k + 1] * scale, 6) & 63 : 0;
+                const int q2 = k + 2 < max_kk ? float2int_weight(p[k + 2] * scale, 6) & 63 : 0;
+                *qptr++ = (unsigned char)(q0 | (q1 << 6));
+                if (k + 1 < max_kk)
+                    *qptr++ = (unsigned char)((q1 >> 2) | (q2 << 4));
+                if (k + 2 < max_kk)
+                    *qptr++ = (unsigned char)(q2 >> 4);
+            }
+        }
+        else
+        {
+            for (; k < max_kk; k++)
+                *qptr++ = (unsigned char)float2int_weight(p[k] * scale, 8);
         }
     }
 }
@@ -297,8 +322,6 @@ static inline int pack_weight_data(const ncnn::Mat& weight_data, const ncnn::Mat
     weight_data_quantized.create(packed_k_bytes, constantN, (size_t)1u);
     if (weight_data_quantized.empty())
         return -100;
-
-    memset(weight_data_quantized.data, 0, weight_data_quantized.total() * weight_data_quantized.elemsize);
 
     #pragma omp parallel for num_threads(num_threads)
     for (int n = 0; n < constantN; n++)

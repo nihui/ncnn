@@ -346,7 +346,6 @@ static inline int quantize_dit_weight(const ncnn::Gemm* op, const DiTQuantizePar
             if (weight_data_quantized)
             {
                 unsigned char* qptr = weight_data_quantized->row<unsigned char>(n);
-                memset(qptr, 0, weight_data_quantized->w);
                 pack_weight_data_row(ptr, K, block_count, params.block_size, params.bits, scale_ptr, qptr);
             }
         }
