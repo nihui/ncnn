@@ -38,6 +38,63 @@ void unpack_output_tile_wq_int8_avx2(const Mat& topT, const Mat& C, Mat& top_blo
 void gemm_transB_packed_tile_wq_int8_xop(const Mat& AT_tile, const Mat& AT_descales_tile, const Mat& BT_tile, const Mat& BT_descales_tile, Mat& topT_tile, int max_ii, int max_jj, int k, int max_kk, int block_size);
 #endif
 
+static inline void pack_B_tile_descales(const Mat& B_scales, float* pd, int j, int max_jj, bool weight_block_quantize)
+{
+    if (B_scales.elemsize == 1u)
+    {
+        // unpack little-endian Q8_0 fp16 multipliers in the same order as B
+        for (int jj = 0; jj < max_jj; jj++)
+        {
+            const unsigned char* ptr = B_scales.row<const unsigned char>(j + jj);
+            for (int g = 0; g < B_scales.w / 2; g++)
+            {
+                pd[(size_t)g * max_jj + jj] = float16_to_float32(ptr[0] | (ptr[1] << 8));
+                ptr += 2;
+            }
+        }
+        return;
+    }
+
+    if (!weight_block_quantize)
+    {
+        memcpy(pd, B_scales.row(j), max_jj * sizeof(float));
+        return;
+    }
+
+#if __AVX2__
+    if (max_jj == 8)
+    {
+        __m256i _index = _mm256_mullo_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(B_scales.w));
+        const float* ptr = B_scales.row(j);
+        for (int g = 0; g < B_scales.w; g++)
+        {
+            __m256 _scale = _mm256_i32gather_ps(ptr + g, _index, sizeof(float));
+            _mm256_store_ps(pd, _mm256_div_ps(_mm256_set1_ps(1.f), _scale));
+            pd += 8;
+        }
+        return;
+    }
+    if (max_jj == 4)
+    {
+        __m128i _index = _mm_mullo_epi32(_mm_setr_epi32(0, 1, 2, 3), _mm_set1_epi32(B_scales.w));
+        const float* ptr = B_scales.row(j);
+        for (int g = 0; g < B_scales.w; g++)
+        {
+            __m128 _scale = _mm_i32gather_ps(ptr + g, _index, sizeof(float));
+            _mm_store_ps(pd, _mm_div_ps(_mm_set1_ps(1.f), _scale));
+            pd += 4;
+        }
+        return;
+    }
+#endif // __AVX2__
+    for (int jj = 0; jj < max_jj; jj++)
+    {
+        const float* ptr = B_scales.row(j + jj);
+        for (int g = 0; g < B_scales.w; g++)
+            pd[(size_t)g * max_jj + jj] = 1.f / ptr[g];
+    }
+}
+
 static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile, Mat& BT_descales_tile, int j, int max_jj, int K, int block_size, bool weight_block_quantize)
 {
 #if NCNN_RUNTIME_CPU && NCNN_AVX512VNNI && __AVX512F__ && !__AVX512VNNI__
@@ -73,7 +130,6 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
 #endif
 
     const int block_count = BT_descales_tile.w;
-    float* pd = BT_descales_tile;
 
     int jj = 0;
 #if __SSE2__
@@ -84,12 +140,9 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
     {
         signed char* pp = BT_tile.row<signed char>(jj);
         const signed char* p0 = B.row<const signed char>(j + jj);
-        const float* ps = B_scales.row(j + jj);
 
         __m256i _vindex = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         _vindex = _mm256_mullo_epi32(_vindex, _mm256_set1_epi32(B.w));
-        __m256i _sindex = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        _sindex = _mm256_mullo_epi32(_sindex, _mm256_set1_epi32(B_scales.w));
 #if __AVX512VNNI__
         __m256i _v127 = _mm256_set1_epi8(127);
 #endif // __AVX512VNNI__
@@ -142,14 +195,9 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
                 pp += 8;
                 p0++;
             }
-
-            __m256 _scale = _mm256_i32gather_ps(ps, _sindex, sizeof(float));
-            if (weight_block_quantize)
-                _scale = _mm256_div_ps(_mm256_set1_ps(1.f), _scale);
-            _mm256_store_ps(pd, _scale);
-            pd += 8;
-            ps++;
         }
+
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 8, weight_block_quantize);
     }
 #endif // __AVX512F__
 #endif // __AVX__
@@ -158,20 +206,14 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
     {
         signed char* pp = BT_tile.row<signed char>(jj);
         const signed char* p0 = B.row<const signed char>(j + jj);
-        const float* ps0 = B_scales.row(j + jj);
 
 #if __AVX2__
         __m128i _vindex = _mm_setr_epi32(0, 1, 2, 3);
         _vindex = _mm_mullo_epi32(_vindex, _mm_set1_epi32(B.w));
-        __m128i _sindex = _mm_setr_epi32(0, 1, 2, 3);
-        _sindex = _mm_mullo_epi32(_sindex, _mm_set1_epi32(B_scales.w));
 #else
         const signed char* p1 = B.row<const signed char>(j + jj + 1);
         const signed char* p2 = B.row<const signed char>(j + jj + 2);
         const signed char* p3 = B.row<const signed char>(j + jj + 3);
-        const float* ps1 = B_scales.row(j + jj + 1);
-        const float* ps2 = B_scales.row(j + jj + 2);
-        const float* ps3 = B_scales.row(j + jj + 3);
 #endif // __AVX2__
 #if __AVX512VNNI__ || (!__AVX512F__ && __AVXVNNI__ && !__AVXVNNIINT8__)
         __m128i _v127 = _mm_set1_epi8(127);
@@ -262,21 +304,9 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
                 pp += 4;
 #endif // __AVX2__
             }
-
-#if __AVX2__
-            __m128 _scale = _mm_i32gather_ps(ps0, _sindex, sizeof(float));
-            if (weight_block_quantize)
-                _scale = _mm_div_ps(_mm_set1_ps(1.f), _scale);
-            _mm_store_ps(pd, _scale);
-            ps0++;
-#else
-            pd[0] = weight_block_quantize ? 1.f / ps0[g] : ps0[g];
-            pd[1] = weight_block_quantize ? 1.f / ps1[g] : ps1[g];
-            pd[2] = weight_block_quantize ? 1.f / ps2[g] : ps2[g];
-            pd[3] = weight_block_quantize ? 1.f / ps3[g] : ps3[g];
-#endif // __AVX2__
-            pd += 4;
         }
+
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 4, weight_block_quantize);
     }
 #endif // __SSE2__
     for (; jj + 1 < max_jj; jj += 2)
@@ -284,8 +314,6 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
         signed char* pp = BT_tile.row<signed char>(jj);
         const signed char* p0 = B.row<const signed char>(j + jj);
         const signed char* p1 = B.row<const signed char>(j + jj + 1);
-        const float* ps0 = B_scales.row(j + jj);
-        const float* ps1 = B_scales.row(j + jj + 1);
 
         for (int g = 0; g < block_count; g++)
         {
@@ -359,17 +387,14 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
                 pp[1] = *p1++;
                 pp += 2;
             }
-
-            pd[0] = weight_block_quantize ? 1.f / ps0[g] : ps0[g];
-            pd[1] = weight_block_quantize ? 1.f / ps1[g] : ps1[g];
-            pd += 2;
         }
+
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 2, weight_block_quantize);
     }
     for (; jj < max_jj; jj += 1)
     {
         signed char* pp = BT_tile.row<signed char>(jj);
         const signed char* p0 = B.row<const signed char>(j + jj);
-        const float* ps0 = B_scales.row(j + jj);
 
         for (int g = 0; g < block_count; g++)
         {
@@ -415,10 +440,9 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
             {
                 *pp++ = *p0++;
             }
-
-            pd[0] = weight_block_quantize ? 1.f / ps0[g] : ps0[g];
-            pd += 1;
         }
+
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 1, weight_block_quantize);
     }
 }
 

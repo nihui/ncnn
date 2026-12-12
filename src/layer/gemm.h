@@ -28,7 +28,6 @@ protected:
     int forward_weight_quantized(const std::vector<Mat>& bottom_blobs, std::vector<Mat>& top_blobs, const Option& opt) const;
 
     bool use_wq_int8(const Option& opt) const;
-    int make_B_descales(Mat& B_descales) const;
 #endif
 
 #if NCNN_INT8

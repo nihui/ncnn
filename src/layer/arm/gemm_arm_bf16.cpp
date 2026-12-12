@@ -63,19 +63,9 @@ void gemm_transB_packed_tile_bf16s_bf16(const Mat& AT_tile, const Mat& BT_tile, 
 #if NCNN_WEIGHT_QUANT && NCNN_ARM84BF16 && __aarch64__ && __ARM_NEON
 #include "gemm_wq_bf16s.h"
 
-void dequantize_B_tile_int4s_bf16s_bf16(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size)
+void dequantize_B_tile_wq_bf16s_bf16(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size, int weight_bits)
 {
-    dequantize_B_tile_int4s_bf16s(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size);
-}
-
-void dequantize_B_tile_int6s_bf16s_bf16(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size)
-{
-    dequantize_B_tile_int6s_bf16s(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size);
-}
-
-void dequantize_B_tile_int8s_bf16s_bf16(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size)
-{
-    dequantize_B_tile_int8s_bf16s(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size);
+    dequantize_B_tile_wq_bf16s(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size, weight_bits);
 }
 #endif // NCNN_WEIGHT_QUANT && NCNN_ARM84BF16 && __aarch64__ && __ARM_NEON
 #endif // NCNN_BF16

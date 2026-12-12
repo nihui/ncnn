@@ -1,14 +1,57 @@
 // Copyright 2026 Tencent
 // SPDX-License-Identifier: BSD-3-Clause
 
+static inline void pack_B_tile_descales(const Mat& B_scales, float* pd, int j, int max_jj, bool weight_block_quantize)
+{
+    if (B_scales.elemsize == 1u)
+    {
+        // unpack little-endian Q8_0 fp16 multipliers in the same order as B
+        for (int jj = 0; jj < max_jj; jj++)
+        {
+            const unsigned char* ptr = B_scales.row<const unsigned char>(j + jj);
+            for (int g = 0; g < B_scales.w / 2; g++)
+            {
+                pd[(size_t)g * max_jj + jj] = float16_to_float32(ptr[0] | (ptr[1] << 8));
+                ptr += 2;
+            }
+        }
+        return;
+    }
+
+    if (!weight_block_quantize)
+    {
+        memcpy(pd, B_scales.row(j), max_jj * sizeof(float));
+        return;
+    }
+
+#if __riscv_vector
+    if (max_jj >= 4)
+    {
+        const size_t vl = __riscv_vsetvl_e32m1(max_jj);
+        const float* ptr = B_scales.row(j);
+        for (int g = 0; g < B_scales.w; g++)
+        {
+            vfloat32m1_t _scale = __riscv_vlse32_v_f32m1(ptr + g, (ptrdiff_t)B_scales.w * sizeof(float), vl);
+            __riscv_vse32_v_f32m1(pd, __riscv_vfrdiv_vf_f32m1(_scale, 1.f, vl), vl);
+            pd += max_jj;
+        }
+        return;
+    }
+#endif // __riscv_vector
+    for (int jj = 0; jj < max_jj; jj++)
+    {
+        const float* ptr = B_scales.row(j + jj);
+        for (int g = 0; g < B_scales.w; g++)
+            pd[(size_t)g * max_jj + jj] = 1.f / ptr[g];
+    }
+}
+
 // output-major tile, block-major within each output tile
 static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile, Mat& BT_descales_tile, int j, int max_jj, int K, int block_size, bool weight_block_quantize)
 {
     const size_t B_hstep = B.w;
-    const size_t B_scales_hstep = B_scales.w;
 #if __riscv_vector
     const ptrdiff_t B_stride = (ptrdiff_t)B_hstep;
-    const ptrdiff_t B_scales_stride = (ptrdiff_t)B_scales_hstep * sizeof(float);
     // use 8-column panels for VLEN >= 256, otherwise 4-column panels
     const int packn = csrr_vlenb() / 4;
     const int packn_n = packn >= 8 ? 8 : 4;
@@ -18,14 +61,12 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
 #endif // __riscv_vector
     const int block_count = BT_descales_tile.w;
     signed char* pp = BT_tile;
-    float* pd = BT_descales_tile;
 
     int jj = 0;
 #if __riscv_vector
     for (; packn_n == 8 && jj + 7 < max_jj; jj += 8)
     {
         const signed char* p0 = B.row<const signed char>(j + jj);
-        const float* ps = B_scales.row(j + jj);
 
         for (int g = 0; g < block_count; g++)
         {
@@ -47,20 +88,14 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
                 p0++;
                 pp += 8;
             }
-
-            vfloat32m1_t _scale = __riscv_vlse32_v_f32m1(ps, B_scales_stride, vl8);
-            if (weight_block_quantize)
-                _scale = __riscv_vfrdiv_vf_f32m1(_scale, 1.f, vl8);
-            __riscv_vse32_v_f32m1(pd, _scale, vl8);
-            ps++;
-            pd += 8;
         }
+
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 8, weight_block_quantize);
     }
 #endif // __riscv_vector
     for (; jj + 3 < max_jj; jj += 4)
     {
         const signed char* p0 = B.row<const signed char>(j + jj);
-        const float* ps = B_scales.row(j + jj);
 
         for (int g = 0; g < block_count; g++)
         {
@@ -109,27 +144,13 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
                 p0++;
                 pp += 4;
             }
-
-#if __riscv_vector
-            vfloat32m1_t _scale = __riscv_vlse32_v_f32m1(ps, B_scales_stride, vl4);
-            if (weight_block_quantize)
-                _scale = __riscv_vfrdiv_vf_f32m1(_scale, 1.f, vl4);
-            __riscv_vse32_v_f32m1(pd, _scale, vl4);
-#else
-            pd[0] = weight_block_quantize ? 1.f / ps[0] : ps[0];
-            pd[1] = weight_block_quantize ? 1.f / ps[B_scales_hstep] : ps[B_scales_hstep];
-            pd[2] = weight_block_quantize ? 1.f / ps[B_scales_hstep * 2] : ps[B_scales_hstep * 2];
-            pd[3] = weight_block_quantize ? 1.f / ps[B_scales_hstep * 3] : ps[B_scales_hstep * 3];
-#endif // __riscv_vector
-            ps++;
-            pd += 4;
         }
+
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 4, weight_block_quantize);
     }
     for (; jj + 1 < max_jj; jj += 2)
     {
         const signed char* p0 = B.row<const signed char>(j + jj);
-        const float* ps0 = B_scales.row(j + jj);
-        const float* ps1 = B_scales.row(j + jj + 1);
 
         for (int g = 0; g < block_count; g++)
         {
@@ -168,24 +189,17 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
                 p0++;
                 pp += 2;
             }
-
-            pd[0] = weight_block_quantize ? 1.f / ps0[g] : ps0[g];
-            pd[1] = weight_block_quantize ? 1.f / ps1[g] : ps1[g];
-            pd += 2;
         }
+
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 2, weight_block_quantize);
     }
     for (; jj < max_jj; jj++)
     {
         const signed char* p0 = B.row<const signed char>(j + jj);
-        const float* ps0 = B_scales.row(j + jj);
+        memcpy(pp, p0, K);
+        pp += K;
 
-        for (int g = 0; g < block_count; g++)
-        {
-            const int max_kk = std::min(K - g * block_size, block_size);
-            for (int kk = 0; kk < max_kk; kk++)
-                *pp++ = *p0++;
-            *pd++ = weight_block_quantize ? 1.f / ps0[g] : ps0[g];
-        }
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 1, weight_block_quantize);
     }
 }
 

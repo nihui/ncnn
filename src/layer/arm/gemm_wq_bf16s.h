@@ -1,14 +1,9 @@
 // Copyright 2026 Tencent
 // SPDX-License-Identifier: BSD-3-Clause
 
-#if NCNN_WEIGHT_QUANT && NCNN_ARM84BF16 && __aarch64__ && __ARM_NEON
-
 #if NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
-void dequantize_B_tile_int4s_bf16s_bf16(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size);
-void dequantize_B_tile_int6s_bf16s_bf16(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size);
-void dequantize_B_tile_int8s_bf16s_bf16(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size);
-#endif // NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
-
+void dequantize_B_tile_wq_bf16s_bf16(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size, int weight_bits);
+#else
 static inline uint16x4_t dequantize_int8x4_to_bf16(uint32_t v, float32x4_t _descale)
 {
     int16x8_t _v = vmovl_s8(vreinterpret_s8_u64(vcreate_u64(v)));
@@ -26,9 +21,6 @@ static inline uint16x4_t dequantize_int8x4_to_bf16(const unsigned char* ptr, flo
 // the caller selects bf16 arithmetic; K tiles and interior quantization block boundaries are aligned to 4
 static void dequantize_B_tile_int4s_bf16s(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size)
 {
-#if NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
-    dequantize_B_tile_int4s_bf16s_bf16(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size);
-#else // NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
     const int k_end = k + max_kk;
     const int g0 = k / block_size;
     const int g_end = (k_end - 1) / block_size + 1;
@@ -252,14 +244,10 @@ static void dequantize_B_tile_int4s_bf16s(const Mat& B, const Mat& B_descales, M
             }
         }
     }
-#endif // NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
 }
 
 static void dequantize_B_tile_int6s_bf16s(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size)
 {
-#if NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
-    dequantize_B_tile_int6s_bf16s_bf16(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size);
-#else // NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
     const int k_end = k + max_kk;
     const int g0 = k / block_size;
     const int g_end = (k_end - 1) / block_size + 1;
@@ -484,14 +472,10 @@ static void dequantize_B_tile_int6s_bf16s(const Mat& B, const Mat& B_descales, M
             }
         }
     }
-#endif // NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
 }
 
 static void dequantize_B_tile_int8s_bf16s(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size)
 {
-#if NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
-    dequantize_B_tile_int8s_bf16s_bf16(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size);
-#else // NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
     const int k_end = k + max_kk;
     const int g0 = k / block_size;
     const int g_end = (k_end - 1) / block_size + 1;
@@ -715,7 +699,20 @@ static void dequantize_B_tile_int8s_bf16s(const Mat& B, const Mat& B_descales, M
             }
         }
     }
-#endif // NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
 }
 
-#endif // NCNN_WEIGHT_QUANT && NCNN_ARM84BF16 && __aarch64__ && __ARM_NEON
+#endif // NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
+
+static void dequantize_B_tile_wq_bf16s(const Mat& B, const Mat& B_descales, Mat& BT_tile, int j, int max_jj, int k, int max_kk, int block_size, int weight_bits)
+{
+#if NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
+    dequantize_B_tile_wq_bf16s_bf16(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size, weight_bits);
+#else
+    if (weight_bits == 4)
+        dequantize_B_tile_int4s_bf16s(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size);
+    else if (weight_bits == 6)
+        dequantize_B_tile_int6s_bf16s(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size);
+    else
+        dequantize_B_tile_int8s_bf16s(B, B_descales, BT_tile, j, max_jj, k, max_kk, block_size);
+#endif // NCNN_RUNTIME_CPU && !__ARM_FEATURE_BF16_VECTOR_ARITHMETIC
+}

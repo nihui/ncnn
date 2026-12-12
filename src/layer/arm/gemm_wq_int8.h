@@ -16,6 +16,37 @@ void unpack_output_tile_wq_int8_asimddp(const Mat& topT, const Mat& C, Mat& top_
 void gemm_transB_packed_tile_wq_int8_asimddp(const Mat& AT_tile, const Mat& AT_descales_tile, const Mat& BT_tile, const Mat& BT_descales_tile, Mat& topT_tile, int max_ii, int max_jj, int k, int max_kk, int block_size);
 #endif
 
+static inline void pack_B_tile_descales(const Mat& B_scales, float* pd, int j, int max_jj, bool weight_block_quantize)
+{
+    if (B_scales.elemsize == 1u)
+    {
+        // unpack little-endian Q8_0 fp16 multipliers in the same order as B
+        for (int jj = 0; jj < max_jj; jj++)
+        {
+            const unsigned char* ptr = B_scales.row<const unsigned char>(j + jj);
+            for (int g = 0; g < B_scales.w / 2; g++)
+            {
+                pd[(size_t)g * max_jj + jj] = float16_to_float32(ptr[0] | (ptr[1] << 8));
+                ptr += 2;
+            }
+        }
+        return;
+    }
+
+    if (!weight_block_quantize)
+    {
+        memcpy(pd, B_scales.row(j), max_jj * sizeof(float));
+        return;
+    }
+
+    for (int jj = 0; jj < max_jj; jj++)
+    {
+        const float* ptr = B_scales.row(j + jj);
+        for (int g = 0; g < B_scales.w; g++)
+            pd[(size_t)g * max_jj + jj] = 1.f / ptr[g];
+    }
+}
+
 static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile, Mat& BT_descales_tile, int j, int max_jj, int K, int block_size, bool weight_block_quantize)
 {
 #if NCNN_RUNTIME_CPU && NCNN_ARM84I8MM && __aarch64__ && !__ARM_FEATURE_MATMUL_INT8
@@ -35,7 +66,6 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
 #endif
 
     const int block_count = BT_descales_tile.w;
-    float* pd = BT_descales_tile;
 
     int jj = 0;
 #if __ARM_NEON
@@ -46,10 +76,6 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
         const signed char* p1 = B.row<const signed char>(j + jj + 1);
         const signed char* p2 = B.row<const signed char>(j + jj + 2);
         const signed char* p3 = B.row<const signed char>(j + jj + 3);
-        const float* ps0 = B_scales.row(j + jj);
-        const float* ps1 = B_scales.row(j + jj + 1);
-        const float* ps2 = B_scales.row(j + jj + 2);
-        const float* ps3 = B_scales.row(j + jj + 3);
 
         for (int g = 0; g < block_count; g++)
         {
@@ -195,12 +221,9 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
                 p2++;
                 p3++;
             }
-
-            *pd++ = weight_block_quantize ? 1.f / ps0[g] : ps0[g];
-            *pd++ = weight_block_quantize ? 1.f / ps1[g] : ps1[g];
-            *pd++ = weight_block_quantize ? 1.f / ps2[g] : ps2[g];
-            *pd++ = weight_block_quantize ? 1.f / ps3[g] : ps3[g];
         }
+
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 4, weight_block_quantize);
     }
 #endif // __ARM_NEON
     for (; jj + 1 < max_jj; jj += 2)
@@ -208,8 +231,6 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
         signed char* pp = BT_tile.row<signed char>(jj);
         const signed char* p0 = B.row<const signed char>(j + jj);
         const signed char* p1 = B.row<const signed char>(j + jj + 1);
-        const float* ps0 = B_scales.row(j + jj);
-        const float* ps1 = B_scales.row(j + jj + 1);
 
         for (int g = 0; g < block_count; g++)
         {
@@ -310,59 +331,17 @@ static void pack_B_tile_wq_int8(const Mat& B, const Mat& B_scales, Mat& BT_tile,
                 p0++;
                 p1++;
             }
-
-            *pd++ = weight_block_quantize ? 1.f / ps0[g] : ps0[g];
-            *pd++ = weight_block_quantize ? 1.f / ps1[g] : ps1[g];
         }
+
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 2, weight_block_quantize);
     }
     for (; jj < max_jj; jj++)
     {
         signed char* pp = BT_tile.row<signed char>(jj);
         const signed char* p0 = B.row<const signed char>(j + jj);
-        const float* ps0 = B_scales.row(j + jj);
+        memcpy(pp, p0, K);
 
-        for (int g = 0; g < block_count; g++)
-        {
-            const int k0 = g * block_size;
-            const int max_kk = std::min(K - k0, block_size);
-            int kk = 0;
-#if __ARM_NEON
-            for (; kk + 15 < max_kk; kk += 16)
-            {
-                vst1q_s8(pp, vld1q_s8(p0));
-                pp += 16;
-                p0 += 16;
-            }
-            for (; kk + 7 < max_kk; kk += 8)
-            {
-                vst1_s8(pp, vld1_s8(p0));
-                pp += 8;
-                p0 += 8;
-            }
-#if __ARM_FEATURE_DOTPROD
-            for (; kk + 3 < max_kk; kk += 4)
-            {
-                pp[0] = p0[0];
-                pp[1] = p0[1];
-                pp[2] = p0[2];
-                pp[3] = p0[3];
-                pp += 4;
-                p0 += 4;
-            }
-#endif // __ARM_FEATURE_DOTPROD
-#endif // __ARM_NEON
-            for (; kk + 1 < max_kk; kk += 2)
-            {
-                pp[0] = p0[0];
-                pp[1] = p0[1];
-                pp += 2;
-                p0 += 2;
-            }
-            for (; kk < max_kk; kk++)
-                *pp++ = *p0++;
-
-            *pd++ = weight_block_quantize ? 1.f / ps0[g] : ps0[g];
-        }
+        pack_B_tile_descales(B_scales, BT_descales_tile.row(jj), j + jj, 1, weight_block_quantize);
     }
 }
 

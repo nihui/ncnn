@@ -5671,49 +5671,44 @@ int Gemm_x86::forward_bf16s(const std::vector<Mat>& bottom_blobs, std::vector<Ma
 #if NCNN_WEIGHT_QUANT
 #include "gemm_int4s.h"
 #include "gemm_int6s.h"
-#include "gemm_int8s.h"
 #if NCNN_BF16
 #include "gemm_wq_int8_bf16s.h"
 #endif // NCNN_BF16
 #include "gemm_wq_int8.h"
+#include "gemm_int8s.h"
 
-static void convrot_A_tile(const Mat& A, Mat& A_tile, int i0, int max_ii, int k0, int transA, int group)
+static void convrot_A_tile(const Mat& A, Mat& A_tile, int i, int max_ii, int k, int max_kk, int transA, int group)
 {
-    const int K = A_tile.w;
     const size_t A_hstep = A.dims == 3 ? A.cstep : (size_t)A.w;
-    const float* ptrA = (const float*)A + (transA ? k0 * A_hstep + i0 : i0 * A_hstep + k0);
+    const float* ptrA = (const float*)A + (transA ? k * A_hstep + i : i * A_hstep + k);
 
-    for (int i = 0; i < max_ii; i++)
+    for (int ii = 0; ii < max_ii; ii++)
     {
-        float* ptr = A_tile.row(i);
+        float* ptr = A_tile.row(ii);
         if (transA)
         {
-            const float* p = ptrA + i;
-            for (int k = 0; k < K; k++)
-                ptr[k] = p[k * A_hstep];
-        }
-        else
-        {
-            memcpy(ptr, ptrA + i * A_hstep, K * sizeof(float));
+            for (int kk = 0; kk < max_kk; kk++)
+                ptr[kk] = ptrA[kk * A_hstep + ii];
         }
 
+        const float* src = transA ? ptr : ptrA + ii * A_hstep;
 #if __SSE2__
         __m128 _half = _mm_set1_ps(0.5f);
-        for (int k = 0; k < K; k += 4)
+        for (int kk = 0; kk < max_kk; kk += 4)
         {
-            __m128 _v = _mm_load_ps(ptr + k);
+            __m128 _v = _mm_loadu_ps(src + kk);
             __m128 _sum = _mm_add_ps(_v, _mm_shuffle_ps(_v, _v, _MM_SHUFFLE(2, 3, 0, 1)));
             _sum = _mm_mul_ps(_mm_add_ps(_sum, _mm_shuffle_ps(_sum, _sum, _MM_SHUFFLE(1, 0, 3, 2))), _half);
-            _mm_store_ps(ptr + k, _mm_sub_ps(_sum, _mm_shuffle_ps(_v, _v, _MM_SHUFFLE(0, 1, 2, 3))));
+            _mm_store_ps(ptr + kk, _mm_sub_ps(_sum, _mm_shuffle_ps(_v, _v, _MM_SHUFFLE(0, 1, 2, 3))));
         }
 
         for (int stride = 4; stride < group; stride *= 4)
         {
-            for (int k = 0; k < K; k += stride * 4)
+            for (int kk = 0; kk < max_kk; kk += stride * 4)
             {
-                for (int kk = 0; kk < stride; kk += 4)
+                for (int j = 0; j < stride; j += 4)
                 {
-                    float* p = ptr + k + kk;
+                    float* p = ptr + kk + j;
                     __m128 _a = _mm_load_ps(p);
                     __m128 _b = _mm_load_ps(p + stride);
                     __m128 _c = _mm_load_ps(p + stride * 2);
@@ -5727,26 +5722,35 @@ static void convrot_A_tile(const Mat& A, Mat& A_tile, int i0, int max_ii, int k0
             }
         }
 #else
-        for (int k = 0; k < K; k += group)
+        for (int kk = 0; kk < max_kk; kk += 4)
         {
-            float* pg = ptr + k;
-            for (int stride = 1; stride < group; stride *= 4)
+            const float a = src[kk];
+            const float b = src[kk + 1];
+            const float c = src[kk + 2];
+            const float d = src[kk + 3];
+            const float sum = (a + b + c + d) * 0.5f;
+            ptr[kk] = sum - d;
+            ptr[kk + 1] = sum - c;
+            ptr[kk + 2] = sum - b;
+            ptr[kk + 3] = sum - a;
+        }
+
+        for (int stride = 4; stride < group; stride *= 4)
+        {
+            for (int kk = 0; kk < max_kk; kk += stride * 4)
             {
-                for (int offset = 0; offset < group; offset += stride * 4)
+                for (int j = 0; j < stride; j++)
                 {
-                    for (int j = 0; j < stride; j++)
-                    {
-                        float* v = pg + offset + j;
-                        const float a = v[0];
-                        const float b = v[stride];
-                        const float c = v[stride * 2];
-                        const float d = v[stride * 3];
-                        const float sum = (a + b + c + d) * 0.5f;
-                        v[0] = sum - d;
-                        v[stride] = sum - c;
-                        v[stride * 2] = sum - b;
-                        v[stride * 3] = sum - a;
-                    }
+                    float* p = ptr + kk + j;
+                    const float a = p[0];
+                    const float b = p[stride];
+                    const float c = p[stride * 2];
+                    const float d = p[stride * 3];
+                    const float sum = (a + b + c + d) * 0.5f;
+                    p[0] = sum - d;
+                    p[stride] = sum - c;
+                    p[stride * 2] = sum - b;
+                    p[stride * 3] = sum - a;
                 }
             }
         }
@@ -5804,10 +5808,6 @@ int Gemm_x86::create_pipeline_wq_fp32(const Option& opt)
     int TILE_M, TILE_N, TILE_K;
     get_optimal_tile_mnk_wq_fp32(0, N, K, constant_TILE_M, constant_TILE_N, constant_TILE_K, TILE_M, TILE_N, TILE_K, opt.num_threads);
 
-    Mat B_descales;
-    if (weight_bits == 8 && make_B_descales(B_descales) != 0)
-        return -100;
-
     const int block_count = (K - 1) / weight_block_size + 1;
 
     // align four-column panels to 16 bytes
@@ -5833,7 +5833,7 @@ int Gemm_x86::create_pipeline_wq_fp32(const Option& opt)
         else if (weight_bits == 6)
             pack_B_tile_int6s(B_data, B_data_quantize_scales, BT_data, BT_data_descales, j, max_jj, K);
         else
-            pack_B_tile_int8s(B_data, B_descales, BT_data, BT_data_descales, j, max_jj, K);
+            pack_B_tile_int8s(B_data, B_data_descales, BT_data, BT_data_descales, j, max_jj, K);
     }
 
     // pre-multiply constant C with beta
@@ -5930,8 +5930,8 @@ static int gemm_BT_x86_wq_fp32(const Mat& A, const Mat& BT, const Mat& BT_descal
         Mat AT_tile = AT.channel(ppi).row_range(ppk, 1);
         if (rotation)
         {
-            Mat A_tile(max_kk, max_ii, A_rotated.channel(get_omp_thread_num()).data);
-            convrot_A_tile(A, A_tile, i, max_ii, k, transA, rotation);
+            Mat A_tile = A_rotated.channel(get_omp_thread_num());
+            convrot_A_tile(A, A_tile, i, max_ii, k, max_kk, transA, rotation);
             pack_A_tile(A_tile, AT_tile, 0, max_ii, 0, max_kk);
             continue;
         }
@@ -6098,10 +6098,7 @@ int Gemm_x86::create_pipeline_wq_int8(const Option& opt)
         return -100;
     }
 
-    Mat B_descales;
-    if (!weight_block_quantize && make_B_descales(B_descales) != 0)
-        return -100;
-    const Mat& B_scales = weight_block_quantize ? B_data_quantize_scales : B_descales;
+    const Mat& B_scales = weight_block_quantize ? B_data_quantize_scales : B_data_descales;
 
     const int nn_N = (N + TILE_N - 1) / TILE_N;
     #pragma omp parallel for num_threads(opt.num_threads)
@@ -6133,7 +6130,7 @@ static void convrot_quantize_A_tile_wq_int8(const Mat& A, Mat& A_tile, Mat& AT_t
     for (int ii = 0; ii < max_ii; ii += A_tile.h)
     {
         const int max_ii0 = std::min(A_tile.h, max_ii - ii);
-        convrot_A_tile(A, A_tile, i + ii, max_ii0, 0, transA, rotation);
+        convrot_A_tile(A, A_tile, i + ii, max_ii0, 0, K, transA, rotation);
 
         Mat AT = AT_tile.row_range(ii, max_ii0);
         Mat AT_descales = AT_descales_tile.row_range(ii, max_ii0);

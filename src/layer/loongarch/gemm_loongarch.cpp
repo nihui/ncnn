@@ -12,7 +12,6 @@ namespace ncnn {
 #if NCNN_WEIGHT_QUANT
 #include "gemm_int4s.h"
 #include "gemm_int6s.h"
-#include "gemm_int8s.h"
 #endif // NCNN_WEIGHT_QUANT
 
 #if NCNN_INT8
@@ -8715,54 +8714,51 @@ int Gemm_loongarch::forward_bf16s(const std::vector<Mat>& bottom_blobs, std::vec
 #include "gemm_wq_int8_bf16s.h"
 #endif
 #include "gemm_wq_int8.h"
+#include "gemm_int8s.h"
 
-static void convrot_A_tile(const Mat& A, Mat& A_tile, int i0, int max_ii, int k0, int transA, int group)
+static void convrot_A_tile(const Mat& A, Mat& A_tile, int i, int max_ii, int k, int max_kk, int transA, int group)
 {
-    const int K = A_tile.w;
     const size_t A_hstep = A.dims == 3 ? A.cstep : (size_t)A.w;
-    const float* ptrA = (const float*)A + (transA ? k0 * A_hstep + i0 : i0 * A_hstep + k0);
+    const float* ptrA = (const float*)A + (transA ? k * A_hstep + i : i * A_hstep + k);
 
-    for (int i = 0; i < max_ii; i++)
+    for (int ii = 0; ii < max_ii; ii++)
     {
-        float* ptr = A_tile.row(i);
+        float* ptr = A_tile.row(ii);
         if (transA)
         {
-            for (int k = 0; k < K; k++)
-                ptr[k] = ptrA[k * A_hstep + i];
-        }
-        else
-        {
-            memcpy(ptr, ptrA + i * A_hstep, K * sizeof(float));
+            for (int kk = 0; kk < max_kk; kk++)
+                ptr[kk] = ptrA[kk * A_hstep + ii];
         }
 
+        const float* src = transA ? ptr : ptrA + ii * A_hstep;
 #if __loongarch_sx
         __m128 _half = __lsx_vreplfr2vr_s(0.5f);
-        int k = 0;
+        int kk = 0;
 #if __loongarch_asx
         __m256 _half256 = __lasx_xvreplfr2vr_s(0.5f);
-        for (; k + 7 < K; k += 8)
+        for (; kk + 7 < max_kk; kk += 8)
         {
-            __m256i _v = __lasx_xvld(ptr + k, 0);
+            __m256i _v = __lasx_xvld(src + kk, 0);
             __m256 _sum = __lasx_xvfadd_s((__m256)_v, (__m256)__lasx_xvshuf4i_w(_v, _LSX_SHUFFLE(2, 3, 0, 1)));
             _sum = __lasx_xvfadd_s(_sum, (__m256)__lasx_xvshuf4i_w((__m256i)_sum, _LSX_SHUFFLE(1, 0, 3, 2)));
             __m256 _reverse = (__m256)__lasx_xvshuf4i_w(_v, _LSX_SHUFFLE(0, 1, 2, 3));
-            __lasx_xvst(__lasx_xvfsub_s(__lasx_xvfmul_s(_sum, _half256), _reverse), ptr + k, 0);
+            __lasx_xvst(__lasx_xvfsub_s(__lasx_xvfmul_s(_sum, _half256), _reverse), ptr + kk, 0);
         }
 #endif // __loongarch_asx
-        for (; k < K; k += 4)
+        for (; kk < max_kk; kk += 4)
         {
-            __m128i _v = __lsx_vld(ptr + k, 0);
+            __m128i _v = __lsx_vld(src + kk, 0);
             __m128 _sum = __lsx_vfadd_s((__m128)_v, (__m128)__lsx_vshuf4i_w(_v, _LSX_SHUFFLE(2, 3, 0, 1)));
             _sum = __lsx_vfadd_s(_sum, (__m128)__lsx_vshuf4i_w((__m128i)_sum, _LSX_SHUFFLE(1, 0, 3, 2)));
             __m128 _reverse = (__m128)__lsx_vshuf4i_w(_v, _LSX_SHUFFLE(0, 1, 2, 3));
-            __lsx_vst(__lsx_vfsub_s(__lsx_vfmul_s(_sum, _half), _reverse), ptr + k, 0);
+            __lsx_vst(__lsx_vfsub_s(__lsx_vfmul_s(_sum, _half), _reverse), ptr + kk, 0);
         }
 
         for (int stride = 4; stride < group; stride *= 4)
         {
-            for (int k0 = 0; k0 < K; k0 += stride * 4)
+            for (int kk = 0; kk < max_kk; kk += stride * 4)
             {
-                float* p0 = ptr + k0;
+                float* p0 = ptr + kk;
                 float* p1 = p0 + stride;
                 float* p2 = p1 + stride;
                 float* p3 = p2 + stride;
@@ -8781,26 +8777,35 @@ static void convrot_A_tile(const Mat& A, Mat& A_tile, int i0, int max_ii, int k0
             }
         }
 #else
-        for (int k = 0; k < K; k += group)
+        for (int kk = 0; kk < max_kk; kk += 4)
         {
-            float* pg = ptr + k;
-            for (int stride = 1; stride < group; stride *= 4)
+            const float a = src[kk];
+            const float b = src[kk + 1];
+            const float c = src[kk + 2];
+            const float d = src[kk + 3];
+            const float sum = (a + b + c + d) * 0.5f;
+            ptr[kk] = sum - d;
+            ptr[kk + 1] = sum - c;
+            ptr[kk + 2] = sum - b;
+            ptr[kk + 3] = sum - a;
+        }
+
+        for (int stride = 4; stride < group; stride *= 4)
+        {
+            for (int kk = 0; kk < max_kk; kk += stride * 4)
             {
-                for (int offset = 0; offset < group; offset += stride * 4)
+                for (int j = 0; j < stride; j++)
                 {
-                    for (int j = 0; j < stride; j++)
-                    {
-                        float* v = pg + offset + j;
-                        const float a = v[0];
-                        const float b = v[stride];
-                        const float c = v[stride * 2];
-                        const float d = v[stride * 3];
-                        const float sum = (a + b + c + d) * 0.5f;
-                        v[0] = sum - d;
-                        v[stride] = sum - c;
-                        v[stride * 2] = sum - b;
-                        v[stride * 3] = sum - a;
-                    }
+                    float* p = ptr + kk + j;
+                    const float a = p[0];
+                    const float b = p[stride];
+                    const float c = p[stride * 2];
+                    const float d = p[stride * 3];
+                    const float sum = (a + b + c + d) * 0.5f;
+                    p[0] = sum - d;
+                    p[stride] = sum - c;
+                    p[stride * 2] = sum - b;
+                    p[stride * 3] = sum - a;
                 }
             }
         }
@@ -8814,7 +8819,7 @@ static void get_optimal_tile_mnk_wq_fp32(int M, int N, int K, int block_size, in
     {
         get_optimal_tile_mnk(M, N, K, constant_TILE_M, constant_TILE_N, constant_TILE_K, TILE_M, TILE_N, TILE_K, nT);
 
-        if (constant_TILE_K == 0 && block_size > 0)
+        if (constant_TILE_K == 0 && block_size < K)
             TILE_K = std::max(block_size, TILE_K / block_size * block_size);
 
         if (M > 0 && constant_TILE_N > 0)
@@ -8856,11 +8861,7 @@ int Gemm_loongarch::create_pipeline_wq_fp32(const Option& opt)
     const int K = constantK;
 
     int TILE_M, TILE_N, TILE_K;
-    get_optimal_tile_mnk_wq_fp32(0, N, K, 0, constant_TILE_M, constant_TILE_N, constant_TILE_K, TILE_M, TILE_N, TILE_K, opt.num_threads);
-
-    Mat B_descales;
-    if (weight_bits == 8 && make_B_descales(B_descales) != 0)
-        return -100;
+    get_optimal_tile_mnk_wq_fp32(0, N, K, weight_block_size, constant_TILE_M, constant_TILE_N, constant_TILE_K, TILE_M, TILE_N, TILE_K, opt.num_threads);
 
     const int block_count = (K - 1) / weight_block_size + 1;
     BT_data.create(B_data.w, N, (size_t)1u);
@@ -8884,7 +8885,7 @@ int Gemm_loongarch::create_pipeline_wq_fp32(const Option& opt)
         else if (weight_bits == 6)
             pack_B_tile_int6s(B_data, B_data_quantize_scales, BT_data, BT_data_descales, j, max_jj, K);
         else
-            pack_B_tile_int8s(B_data, B_descales, BT_data, BT_data_descales, j, max_jj, K);
+            pack_B_tile_int8s(B_data, B_data_descales, BT_data, BT_data_descales, j, max_jj, K);
     }
 
     if (opt.lightmode)
@@ -8905,8 +8906,6 @@ static int gemm_BT_loongarch_wq_fp32(const Mat& A, const Mat& BT, const Mat& BT_
 
     int TILE_M, TILE_N, TILE_K;
     get_optimal_tile_mnk_wq_fp32(M, N, K, block_size, constant_TILE_M, constant_TILE_N, constant_TILE_K, TILE_M, TILE_N, TILE_K, nT);
-    if (block_size == 0)
-        block_size = K;
 
     if (rotation)
         TILE_K = std::max(rotation, TILE_K / rotation * rotation);
@@ -8959,8 +8958,8 @@ static int gemm_BT_loongarch_wq_fp32(const Mat& A, const Mat& BT, const Mat& BT_
         Mat AT_tile = AT.channel(ppi).row_range(ppk, 1);
         if (rotation)
         {
-            Mat A_tile(max_kk, max_ii, A_rotated.channel(get_omp_thread_num()).data);
-            convrot_A_tile(A, A_tile, i, max_ii, k, transA, rotation);
+            Mat A_tile = A_rotated.channel(get_omp_thread_num());
+            convrot_A_tile(A, A_tile, i, max_ii, k, max_kk, transA, rotation);
             pack_A_tile(A_tile, AT_tile, 0, max_ii, 0, max_kk);
             continue;
         }
@@ -9039,9 +9038,8 @@ int Gemm_loongarch::forward_wq_fp32(const std::vector<Mat>& bottom_blobs, std::v
     if (top_blob.empty())
         return -100;
 
-    const int block_size = (weight_block_quantize || quantize_term == 900) ? weight_block_size : 0;
     int ret = gemm_BT_loongarch_wq_fp32(A, BT_data, BT_data_descales, C, top_blob, broadcast_type_C, N, K, transA, weight_int8_rotation, output_transpose, alpha, beta,
-                                        weight_bits, block_size, constant_TILE_M, constant_TILE_N, constant_TILE_K, opt);
+                                        weight_bits, weight_block_size, constant_TILE_M, constant_TILE_N, constant_TILE_K, opt);
     if (ret != 0)
         return ret;
 
@@ -9076,10 +9074,7 @@ int Gemm_loongarch::create_pipeline_wq_int8(const Option& opt)
     int TILE_M, TILE_N, TILE_K;
     get_optimal_tile_mnk_wq_int8(0, N, K, block_size, constant_TILE_M, constant_TILE_N, constant_TILE_K, TILE_M, TILE_N, TILE_K, opt.num_threads);
 
-    Mat B_descales;
-    if (!weight_block_quantize && make_B_descales(B_descales) != 0)
-        return -100;
-    const Mat& B_scales = weight_block_quantize ? B_data_quantize_scales : B_descales;
+    const Mat& B_scales = weight_block_quantize ? B_data_quantize_scales : B_data_descales;
 
     const int nn_N = (N + TILE_N - 1) / TILE_N;
 
@@ -9111,7 +9106,7 @@ static void convrot_quantize_A_tile_wq_int8(const Mat& A, Mat& A_tile, Mat& AT_t
     for (int ii = 0; ii < max_ii; ii += A_tile.h)
     {
         const int max_ii0 = std::min(A_tile.h, max_ii - ii);
-        convrot_A_tile(A, A_tile, i + ii, max_ii0, 0, transA, rotation);
+        convrot_A_tile(A, A_tile, i + ii, max_ii0, 0, K, transA, rotation);
 
         Mat AT = AT_tile.row_range(ii, max_ii0);
         Mat AT_descales = AT_descales_tile.row_range(ii, max_ii0);
