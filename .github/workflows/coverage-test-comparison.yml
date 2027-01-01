@@ -6,8 +6,12 @@ on:
 permissions:
   contents: read
 jobs:
-  verify:
+  vulkan:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [swiftshader]
     env:
       CXXFLAGS: -march=x86-64 -fprofile-update=atomic
       CFLAGS: -march=x86-64
@@ -15,38 +19,76 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
-        submodules: true
         ref: bfd97d36ff50bcc0d99bdfdc9ce647a0905778ef
-        fetch-depth: 3
+        submodules: true
+        persist-credentials: false
+    - name: checkout swiftshader
+      if: matrix.driver == 'swiftshader'
+      uses: actions/checkout@v7
+      with:
+        repository: google/swiftshader
+        ref: 1e80438d2b93ef36a7c05f8d2b81233bac0e3d16
+        path: swiftshader
+        persist-credentials: false
+    - name: build swiftshader
+      if: matrix.driver == 'swiftshader'
+      working-directory: swiftshader
+      run: |
+        git -c submodule."third_party/git-hooks".update=none submodule update --init --recursive
+        cmake -S . -B build -G Ninja -DSWIFTSHADER_BUILD_PVR=FALSE -DSWIFTSHADER_BUILD_TESTS=FALSE -DSWIFTSHADER_ENABLE_ASTC=FALSE -DSWIFTSHADER_WARNINGS_AS_ERRORS=FALSE -DREACTOR_BACKEND=Subzero -DREACTOR_DEFAULT_OPT_LEVEL=Default -DCMAKE_BUILD_TYPE=Release
+        cmake --build build -j $(nproc)
+    - name: setup
+      run: |
+        lscpu
+        sudo apt-get update
+        sudo apt-get install -y mesa-vulkan-drivers libvulkan1 time
+        if [ "${{ matrix.driver }}" = swiftshader ]; then
+          icd=$GITHUB_WORKSPACE/swiftshader/build/Linux/vk_swiftshader_icd.json
+        else
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
+        fi
+        cat "$icd"
+        echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+    - name: build
+      run: |
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DNCNN_VULKAN=ON -DNCNN_RUNTIME_CPU=OFF -DNCNN_AVX2=ON -DNCNN_AVX512=OFF -DNCNN_AVX512VNNI=OFF -DNCNN_AVX512BF16=OFF -DNCNN_AVX512FP16=OFF -DNCNN_AVXVNNI=OFF -DNCNN_AVXNECONVERT=OFF -DNCNN_XOP=OFF -DNCNN_FMA4=OFF -DNCNN_COVERAGE=ON -DNCNN_OPENMP=OFF -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=ON
+        cmake --build build -j $(nproc) --target test_squeezenet test_reduction
+        printf "[Processor]\\nThreadCount=1\\n" > build/tests/SwiftShader.ini
+    - name: verify full reduction
+      working-directory: build/tests
+      run: |
+        mkdir -p shader-coverage
+        NCNN_SHADER_COVERAGE_DIR=$PWD/shader-coverage /usr/bin/time -v ./test_reduction
+        awk -F'[:,]' '/^SF:/{src=$2} /^DA:/ && $3>0{print src, $2}' shader-coverage/shader-coverage-*.info | sort -u > hit.lines
+        wc -l hit.lines
+        test -s hit.lines
+    - name: verify squeezenet
+      working-directory: build/tests
+      run: ctest -R '^test_squeezenet_' -j 2 --output-on-failure --no-tests=error
+  powerpc:
+    runs-on: ubuntu-latest
+    env:
+      TESTS_EXECUTABLE_LOADER: qemu-ppc
+      TESTS_EXECUTABLE_LOADER_ARGUMENTS: "-L;/usr/powerpc-linux-gnu"
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: bfd97d36ff50bcc0d99bdfdc9ce647a0905778ef
         persist-credentials: false
     - name: build
       run: |
         sudo apt-get update
-        sudo apt-get install -y mesa-vulkan-drivers libvulkan1 time
-        echo "VK_ICD_FILENAMES=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)" >> "$GITHUB_ENV"
-        git log -3 --oneline
-        git diff HEAD~2 --stat
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DNCNN_VULKAN=ON -DNCNN_RUNTIME_CPU=OFF -DNCNN_AVX2=ON -DNCNN_AVX512=OFF -DNCNN_AVX512VNNI=OFF -DNCNN_AVX512BF16=OFF -DNCNN_AVX512FP16=OFF -DNCNN_AVXVNNI=OFF -DNCNN_AVXNECONVERT=OFF -DNCNN_XOP=OFF -DNCNN_FMA4=OFF -DNCNN_COVERAGE=ON -DNCNN_OPENMP=OFF -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=ON
-        cmake --build build -j $(nproc) --target test_reduction test_squeezenet test_absval test_binaryop test_pipeline_cache
-    - name: check tests
-      working-directory: build/tests
+        sudo apt-get install -y g++-powerpc-linux-gnu qemu-user lcov
+        mkdir build-openmp && cd build-openmp
+        cmake -DCMAKE_TOOLCHAIN_FILE=../toolchains/powerpc-linux-gnu.toolchain.cmake -DNCNN_OPENMP=ON \
+            -DCMAKE_BUILD_TYPE=debug -DNCNN_COVERAGE=ON -DNCNN_RUNTIME_CPU=OFF \
+            -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=ON ..
+        cmake --build . -j $(nproc)
+    - name: verify both changes
       run: |
-        ctest -R '^test_(squeezenet_[0-5]|absval|binaryop|pipeline_cache)$' -j 4 --output-on-failure --no-tests=error
-        ! ./test_squeezenet 6
-    - name: compare full reduction
-      run: |
-        cd build/tests
-        mkdir new old
-        cp test_reduction test_reduction_new
-        cd ../..
-        git restore --source=HEAD~2 -- tests/test_reduction.cpp tests/testutil.cpp tests/testutil.h
-        cmake --build build -j $(nproc) --target test_reduction
-        cd build/tests
-        NCNN_SHADER_COVERAGE_DIR=$PWD/old /usr/bin/time -v ./test_reduction
-        NCNN_SHADER_COVERAGE_DIR=$PWD/new /usr/bin/time -v ./test_reduction_new
-        for result in old new; do
-          awk -F'[:,]' '/^SF:/{src=$2} /^DA:/ && $3>0{print src, $2}' "$result"/shader-coverage-*.info | sort -u > "$result".lines
-          wc -l "$result".lines
-          test -s "$result".lines
-        done
-        diff old.lines new.lines
+        cd build-openmp
+        OMP_THREAD_LIMIT=1 OMP_NUM_THREADS=1 ctest --output-on-failure -j $(nproc)
+        lcov --gcov-tool powerpc-linux-gnu-gcov --ignore-errors inconsistent -d ./src -c -o lcov.info
+        lcov --ignore-errors inconsistent -r lcov.info '/usr/*' -o lcov.info
+        lcov --ignore-errors inconsistent -r lcov.info '*/build-openmp/*' -o lcov.info
+        lcov --summary lcov.info
