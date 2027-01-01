@@ -1,0 +1,88 @@
+name: coverage-test-comparison
+on:
+  push:
+    branches: [bench-squeezenet-reduction-ci]
+    paths: ['.github/workflows/coverage-test-comparison.yml']
+permissions:
+  contents: read
+jobs:
+  powerpc:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - name: build
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y g++-powerpc-linux-gnu qemu-user time
+        sed -i '/^static int test_squeezenet_batch(/,$ s/, 227, 227);/, getenv("SMALL_BATCH") ? 67 : 227, getenv("SMALL_BATCH") ? 67 : 227);/' tests/test_squeezenet.cpp
+        git diff
+        cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/toolchains/powerpc-linux-gnu.toolchain.cmake -DNCNN_RUNTIME_CPU=OFF -DNCNN_OPENMP=OFF -DNCNN_COVERAGE=ON -DCMAKE_BUILD_TYPE=Debug -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=ON
+        cmake --build build -j $(nproc) --target test_squeezenet
+    - name: compare
+      working-directory: build/tests
+      run: |
+        /usr/bin/time -v qemu-ppc -L /usr/powerpc-linux-gnu ./test_squeezenet 0
+        SMALL_BATCH=1 /usr/bin/time -v qemu-ppc -L /usr/powerpc-linux-gnu ./test_squeezenet 0
+        SMALL_BATCH=1 TESTS_EXECUTABLE_LOADER=qemu-ppc TESTS_EXECUTABLE_LOADER_ARGUMENTS="-L;/usr/powerpc-linux-gnu" ctest -R '^test_squeezenet_' -j $(nproc) --output-on-failure --no-tests=error
+  vulkan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [swiftshader, llvmpipe]
+    env:
+      CXXFLAGS: -march=x86-64 -fprofile-update=atomic
+      CFLAGS: -march=x86-64
+      LP_NUM_THREADS: 4
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+        persist-credentials: false
+    - name: setup
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y mesa-vulkan-drivers libvulkan1 time
+        if [ "${{ matrix.driver }}" = swiftshader ]; then
+          icd=/opt/google/chrome/vk_swiftshader_icd.json
+        else
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
+        fi
+        cat "$icd"
+        echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+    - name: build
+      run: |
+        sed -i '/^int PipelineCache::get_pipeline(int shader_type_index/,/^}/ s/\/\/ NCNN_LOGE("new_pipeline %d", last_digest_index);/NCNN_LOGE("pipeline built %d", shader_type_index);/' src/pipelinecache.cpp
+        sed -i 's/opt.pipeline_cache = \&pipeline_cache;/opt.pipeline_cache = getenv("REUSE") ? get_gpu_layer_pipeline_cache() : \&pipeline_cache;/' tests/testutil.cpp
+        sed -i '/^int test_layer_gpu(int .*const ncnn::Mat\& a, ncnn::Mat\& d/,/^}/ s/^        cmd.submit_and_wait();/        fprintf(stderr, "gpu comparison hint=%d\\n", top_shape.dims); cmd.submit_and_wait();/' tests/testutil.cpp
+        sed -i '/^int main()/,$ { s/op_type < OP_TYPE_MAX/op_type < (getenv("SAMPLE") ? 1 : OP_TYPE_MAX)/; s/^    op_type = 0;$/    if (getenv("SAMPLE")) return 0; op_type = 0;/; }' tests/test_reduction.cpp
+        sed -i '/^static int test_squeezenet_batch(/,$ s/, 227, 227);/, 67, 67);/' tests/test_squeezenet.cpp
+        git diff
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DNCNN_VULKAN=ON -DNCNN_RUNTIME_CPU=OFF -DNCNN_COVERAGE=ON -DNCNN_OPENMP=OFF -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=ON
+        cmake --build build -j $(nproc) --target test_squeezenet test_reduction
+        printf "[Processor]\\nThreadCount=1\\n" > build/tests/SwiftShader.ini
+    - name: compare
+      working-directory: build/tests
+      run: |
+        for version in old new; do
+          if [ "$version" = new ]; then export REUSE=1; fi
+          SAMPLE=1 /usr/bin/time -v ./test_reduction 2> $version.log || { tail -50 $version.log; exit 1; }
+          head -15 $version.log
+          grep -c 'pipeline built' $version.log
+          grep 'gpu comparison' $version.log > $version.trace
+          wc -l $version.trace
+          tail -23 $version.log
+        done
+        diff old.trace new.trace
+    - name: full reduction
+      working-directory: build/tests
+      run: |
+        REUSE=1 /usr/bin/time -v ./test_reduction 2>full.log || { tail -50 full.log; exit 1; }
+        grep -c 'pipeline built' full.log
+        grep -c 'gpu comparison' full.log
+        tail -23 full.log
+    - name: full squeezenet
+      working-directory: build/tests
+      run: ctest -R '^test_squeezenet_' -j 2 --output-on-failure --no-tests=error
