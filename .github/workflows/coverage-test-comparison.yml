@@ -6,26 +6,6 @@ on:
 permissions:
   contents: read
 jobs:
-  powerpc:
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v7
-      with:
-        persist-credentials: false
-    - name: build
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y g++-powerpc-linux-gnu qemu-user time
-        sed -i '/^static int test_squeezenet_batch(/,$ s/, 227, 227);/, getenv("SMALL_BATCH") ? 67 : 227, getenv("SMALL_BATCH") ? 67 : 227);/' tests/test_squeezenet.cpp
-        git diff
-        cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/toolchains/powerpc-linux-gnu.toolchain.cmake -DNCNN_RUNTIME_CPU=OFF -DNCNN_OPENMP=OFF -DNCNN_COVERAGE=ON -DCMAKE_BUILD_TYPE=Debug -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=ON
-        cmake --build build -j $(nproc) --target test_squeezenet
-    - name: compare
-      working-directory: build/tests
-      run: |
-        /usr/bin/time -v qemu-ppc -L /usr/powerpc-linux-gnu ./test_squeezenet 0
-        SMALL_BATCH=1 /usr/bin/time -v qemu-ppc -L /usr/powerpc-linux-gnu ./test_squeezenet 0
-        SMALL_BATCH=1 TESTS_EXECUTABLE_LOADER=qemu-ppc TESTS_EXECUTABLE_LOADER_ARGUMENTS="-L;/usr/powerpc-linux-gnu" ctest -R '^test_squeezenet_' -j $(nproc) --output-on-failure --no-tests=error
   vulkan:
     runs-on: ubuntu-latest
     strategy:
@@ -41,12 +21,28 @@ jobs:
       with:
         submodules: true
         persist-credentials: false
+    - name: checkout swiftshader
+      if: matrix.driver == 'swiftshader'
+      uses: actions/checkout@v7
+      with:
+        repository: google/swiftshader
+        ref: 1e80438d2b93ef36a7c05f8d2b81233bac0e3d16
+        path: swiftshader
+        persist-credentials: false
+    - name: build swiftshader
+      if: matrix.driver == 'swiftshader'
+      working-directory: swiftshader
+      run: |
+        git -c submodule."third_party/git-hooks".update=none submodule update --init --recursive
+        cmake -S . -B build -G Ninja -DSWIFTSHADER_BUILD_PVR=FALSE -DSWIFTSHADER_BUILD_TESTS=FALSE -DSWIFTSHADER_ENABLE_ASTC=FALSE -DSWIFTSHADER_WARNINGS_AS_ERRORS=FALSE -DREACTOR_BACKEND=Subzero -DREACTOR_DEFAULT_OPT_LEVEL=Default -DCMAKE_BUILD_TYPE=Release
+        cmake --build build -j $(nproc)
     - name: setup
       run: |
+        lscpu
         sudo apt-get update
         sudo apt-get install -y mesa-vulkan-drivers libvulkan1 time
         if [ "${{ matrix.driver }}" = swiftshader ]; then
-          icd=/opt/google/chrome/vk_swiftshader_icd.json
+          icd=$GITHUB_WORKSPACE/swiftshader/build/Linux/vk_swiftshader_icd.json
         else
           icd=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
         fi
@@ -60,7 +56,7 @@ jobs:
         sed -i '/^int main()/,$ { s/op_type < OP_TYPE_MAX/op_type < (getenv("SAMPLE") ? 1 : OP_TYPE_MAX)/; s/^    op_type = 0;$/    if (getenv("SAMPLE")) return 0; op_type = 0;/; }' tests/test_reduction.cpp
         sed -i '/^static int test_squeezenet_batch(/,$ s/, 227, 227);/, 67, 67);/' tests/test_squeezenet.cpp
         git diff
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DNCNN_VULKAN=ON -DNCNN_RUNTIME_CPU=OFF -DNCNN_COVERAGE=ON -DNCNN_OPENMP=OFF -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=ON
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DNCNN_VULKAN=ON -DNCNN_RUNTIME_CPU=OFF -DNCNN_AVX2=ON -DNCNN_AVX512=OFF -DNCNN_AVX512VNNI=OFF -DNCNN_AVX512BF16=OFF -DNCNN_AVX512FP16=OFF -DNCNN_AVXVNNI=OFF -DNCNN_AVXNECONVERT=OFF -DNCNN_XOP=OFF -DNCNN_FMA4=OFF -DNCNN_COVERAGE=ON -DNCNN_OPENMP=OFF -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=ON
         cmake --build build -j $(nproc) --target test_squeezenet test_reduction
         printf "[Processor]\\nThreadCount=1\\n" > build/tests/SwiftShader.ini
     - name: compare
