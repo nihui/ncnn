@@ -6,89 +6,97 @@ on:
 permissions:
   contents: read
 jobs:
-  vulkan:
+  verify:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        driver: [swiftshader]
+        targets:
+        - test_reduction
+        - test_convolution_2
+        - test_binaryop
+        - test_absval test_pipeline_cache test_reshape test_softmax test_permute
     env:
+      TARGETS: ${{ matrix.targets }}
       CXXFLAGS: -march=x86-64 -fprofile-update=atomic
       CFLAGS: -march=x86-64
       LP_NUM_THREADS: 4
     steps:
     - uses: actions/checkout@v7
       with:
-        ref: bfd97d36ff50bcc0d99bdfdc9ce647a0905778ef
         submodules: true
+        ref: bfd97d36ff50bcc0d99bdfdc9ce647a0905778ef
+        fetch-depth: 3
         persist-credentials: false
-    - name: checkout swiftshader
-      if: matrix.driver == 'swiftshader'
-      uses: actions/checkout@v7
-      with:
-        repository: google/swiftshader
-        ref: 1e80438d2b93ef36a7c05f8d2b81233bac0e3d16
-        path: swiftshader
-        persist-credentials: false
-    - name: build swiftshader
-      if: matrix.driver == 'swiftshader'
-      working-directory: swiftshader
+    - name: build
       run: |
-        git -c submodule."third_party/git-hooks".update=none submodule update --init --recursive
-        cmake -S . -B build -G Ninja -DSWIFTSHADER_BUILD_PVR=FALSE -DSWIFTSHADER_BUILD_TESTS=FALSE -DSWIFTSHADER_ENABLE_ASTC=FALSE -DSWIFTSHADER_WARNINGS_AS_ERRORS=FALSE -DREACTOR_BACKEND=Subzero -DREACTOR_DEFAULT_OPT_LEVEL=Default -DCMAKE_BUILD_TYPE=Release
-        cmake --build build -j $(nproc)
-    - name: setup
-      run: |
-        lscpu
         sudo apt-get update
         sudo apt-get install -y mesa-vulkan-drivers libvulkan1 time
-        if [ "${{ matrix.driver }}" = swiftshader ]; then
-          icd=$GITHUB_WORKSPACE/swiftshader/build/Linux/vk_swiftshader_icd.json
-        else
-          icd=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
-        fi
-        cat "$icd"
-        echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
-    - name: build
-      run: |
+        echo "VK_ICD_FILENAMES=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)" >> "$GITHUB_ENV"
         cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DNCNN_VULKAN=ON -DNCNN_RUNTIME_CPU=OFF -DNCNN_AVX2=ON -DNCNN_AVX512=OFF -DNCNN_AVX512VNNI=OFF -DNCNN_AVX512BF16=OFF -DNCNN_AVX512FP16=OFF -DNCNN_AVXVNNI=OFF -DNCNN_AVXNECONVERT=OFF -DNCNN_XOP=OFF -DNCNN_FMA4=OFF -DNCNN_COVERAGE=ON -DNCNN_OPENMP=OFF -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=ON
-        cmake --build build -j $(nproc) --target test_squeezenet test_reduction
-        printf "[Processor]\\nThreadCount=1\\n" > build/tests/SwiftShader.ini
-    - name: verify full reduction
+        cmake --build build -j $(nproc) --target $TARGETS
+        mkdir -p build/tests/original
+        for t in $TARGETS; do cp build/tests/$t build/tests/original/; done
+        git restore --source=HEAD^ -- tests/test_reduction.cpp tests/testutil.h tests/testutil.cpp
+        git apply - <<'PATCH'
+        --- a/tests/testutil.cpp
+        +++ b/tests/testutil.cpp
+        @@ -1328,14 +1328,12 @@
+             // gpu shape hint
+             if (!(flag & TEST_LAYER_DISABLE_GPU_TESTING))
+             {
+        -        ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device();
+        -        ncnn::PipelineCache pipeline_cache(vkdev);
+        -
+                 ncnn::Option opt = _opt;
+        -        opt.pipeline_cache = &pipeline_cache;
+        +        opt.pipeline_cache = get_gpu_layer_pipeline_cache();
+        
+                 std::vector<ncnn::Mat> d;
+                 int ret = test_layer_gpu(typeindex, pd, weights, opt, a, top_blob_count, d, b, flag);
+        +        clear_gpu_layer_pipeline_cache_if_needed();
+                 if (ret != 233 && (ret != 0 || CompareMat(b, d, epsilon) != 0))
+                 {
+                     fprintf(stderr, "test_layer_gpu failed with shape hint\n");
+        @@ -1900,14 +1898,12 @@
+             // gpu shape hint
+             if (!(flag & TEST_LAYER_DISABLE_GPU_TESTING))
+             {
+        -        ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device();
+        -        ncnn::PipelineCache pipeline_cache(vkdev);
+        -
+                 ncnn::Option opt = _opt;
+        -        opt.pipeline_cache = &pipeline_cache;
+        +        opt.pipeline_cache = get_gpu_layer_pipeline_cache();
+        
+                 ncnn::Mat d;
+                 int ret = test_layer_gpu(typeindex, pd, weights, opt, a, d, b, flag);
+        +        clear_gpu_layer_pipeline_cache_if_needed();
+                 if (ret != 233 && (ret != 0 || CompareMat(b, d, epsilon) != 0))
+                 {
+                     fprintf(stderr, "test_layer_gpu failed with shape hint\n");
+        PATCH
+        echo "35c324232d2862b24e637d227350832c27d9520d00b125329027dcba9cafde4c  tests/testutil.cpp" | sha256sum -c -
+        git diff HEAD^ --stat
+        cmake --build build -j $(nproc) --target $TARGETS
+    - name: compare
       working-directory: build/tests
       run: |
-        mkdir -p shader-coverage
-        NCNN_SHADER_COVERAGE_DIR=$PWD/shader-coverage /usr/bin/time -v ./test_reduction
-        awk -F'[:,]' '/^SF:/{src=$2} /^DA:/ && $3>0{print src, $2}' shader-coverage/shader-coverage-*.info | sort -u > hit.lines
-        wc -l hit.lines
-        test -s hit.lines
-    - name: verify squeezenet
-      working-directory: build/tests
-      run: ctest -R '^test_squeezenet_' -j 2 --output-on-failure --no-tests=error
-  powerpc:
-    runs-on: ubuntu-latest
-    env:
-      TESTS_EXECUTABLE_LOADER: qemu-ppc
-      TESTS_EXECUTABLE_LOADER_ARGUMENTS: "-L;/usr/powerpc-linux-gnu"
-    steps:
-    - uses: actions/checkout@v7
-      with:
-        ref: bfd97d36ff50bcc0d99bdfdc9ce647a0905778ef
-        persist-credentials: false
-    - name: build
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y g++-powerpc-linux-gnu qemu-user lcov
-        mkdir build-openmp && cd build-openmp
-        cmake -DCMAKE_TOOLCHAIN_FILE=../toolchains/powerpc-linux-gnu.toolchain.cmake -DNCNN_OPENMP=ON \
-            -DCMAKE_BUILD_TYPE=debug -DNCNN_COVERAGE=ON -DNCNN_RUNTIME_CPU=OFF \
-            -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=ON ..
-        cmake --build . -j $(nproc)
-    - name: verify both changes
-      run: |
-        cd build-openmp
-        OMP_THREAD_LIMIT=1 OMP_NUM_THREADS=1 ctest --output-on-failure -j $(nproc)
-        lcov --gcov-tool powerpc-linux-gnu-gcov --ignore-errors inconsistent -d ./src -c -o lcov.info
-        lcov --ignore-errors inconsistent -r lcov.info '/usr/*' -o lcov.info
-        lcov --ignore-errors inconsistent -r lcov.info '*/build-openmp/*' -o lcov.info
-        lcov --summary lcov.info
+        for t in $TARGETS; do
+          for mode in original shared; do
+            echo "checking $t $mode"
+            exe=./$t
+            if [ "$mode" = original ]; then exe=original/$t; fi
+            dir=$PWD/$mode-$t
+            mkdir "$dir"
+            NCNN_SHADER_COVERAGE_DIR="$dir" /usr/bin/time -f "$t $mode %e sec %M KiB" "$exe"
+            find .. -name '*.gcda' -delete
+            if compgen -G "$dir/shader-coverage-*.info" > /dev/null; then
+              awk -F'[:,]' '/^SF:/{src=$2} /^DA:/ && $3>0{print src, $2}' "$dir"/shader-coverage-*.info | sort -u > "$dir.lines"
+            else
+              touch "$dir.lines"
+            fi
+            wc -l "$dir.lines"
+          done
+          diff "original-$t.lines" "shared-$t.lines"
+        done
