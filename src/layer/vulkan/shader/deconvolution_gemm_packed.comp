@@ -5,7 +5,7 @@
 
 #define LOCAL_MEMORY_UNROLL_INCH 8
 
-layout(constant_id = 0) const int maxk = 1;
+layout(constant_id = 0) const int fp32_col = 0;
 layout(constant_id = 1) const int elempack = 1;
 layout(constant_id = 2) const int out_elempack = 1;
 
@@ -27,6 +27,10 @@ layout(binding = 1) writeonly buffer col_blob_1 { sfp col_blob_data_1[]; };
 layout(binding = 2) readonly buffer bottom_blob_4 { sfpvec4 bottom_blob_data_4[]; };
 layout(binding = 3) writeonly buffer col_blob_4 { sfpvec4 col_blob_data_4[]; };
 layout(binding = 4) readonly buffer weight_blob { sfpvec4 weight_data[]; };
+
+#if NCNN_bf16_storage || NCNN_bf16_packed
+layout(binding = 5) writeonly buffer col_blob_fp32 { vec4 col_blob_fp32_data[]; };
+#endif
 
 layout(push_constant) uniform parameter
 {
@@ -248,6 +252,25 @@ void main()
 #endif
 
     const int gi = gy * psc(outcstep) + gx;
+
+#if NCNN_bf16_storage || NCNN_bf16_packed
+    if (fp32_col == 1)
+    {
+        if (out_elempack == 4)
+        {
+            col_blob_fp32_data[gi] = sum0;
+            if (gx + 1 < psc(outcstep)) col_blob_fp32_data[gi + 1] = sum1;
+            if (gx + 2 < psc(outcstep)) col_blob_fp32_data[gi + 2] = sum2;
+            if (gx + 3 < psc(outcstep)) col_blob_fp32_data[gi + 3] = sum3;
+        }
+        else // out_elempack == 1
+        {
+            // pack1 fp32 cstep is a multiple of four
+            col_blob_fp32_data[gi / 4] = vec4(sum0.x, sum1.x, sum2.x, sum3.x);
+        }
+        return;
+    }
+#endif
 
     if (out_elempack == 4)
     {

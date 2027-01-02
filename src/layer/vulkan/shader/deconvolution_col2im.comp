@@ -17,8 +17,9 @@ layout(constant_id = 7) const int activation_type = 0;
 layout(constant_id = 8) const float activation_param_0 = 0;
 layout(constant_id = 9) const float activation_param_1 = 0;
 layout(constant_id = 10) const int outc = 0;
+layout(constant_id = 11) const int fp32_col = 0;
 
-#define shape_constant_id_offset 11
+#define shape_constant_id_offset 12
 layout(constant_id = shape_constant_id_offset + 0) const int w = 0;
 layout(constant_id = shape_constant_id_offset + 1) const int h = 0;
 layout(constant_id = shape_constant_id_offset + 2) const int cstep = 0;
@@ -30,6 +31,10 @@ layout(constant_id = shape_constant_id_offset + 5) const int outcstep = 0;
 layout(binding = 0) readonly buffer col_blob { sfp col_blob_data[]; };
 layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
 layout(binding = 2) readonly buffer bias_blob { sfp bias_data[]; };
+
+#if NCNN_bf16_storage || NCNN_bf16_packed
+layout(binding = 3) readonly buffer col_blob_fp32 { float col_blob_fp32_data[]; };
+#endif
 
 layout(push_constant) uniform parameter
 {
@@ -87,7 +92,11 @@ void main()
 
                 const int gi = (gz * maxk + h_k * kernel_w + w_k) * psc(cstep) + sy * psc(w) + sx;
 
+#if NCNN_bf16_storage || NCNN_bf16_packed
+                sum += fp32_col == 1 ? col_blob_fp32_data[gi] : buffer_ld1(col_blob_data, gi);
+#else
                 sum += buffer_ld1(col_blob_data, gi);
+#endif
             }
         }
     }

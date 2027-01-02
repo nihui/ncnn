@@ -341,6 +341,60 @@ static int test_deconvolution_1()
            || test_deconvolution_dynamic(4, 3, 17, 1, 3, 1, 1, 1, 1, 0, 0, 0, 0);
 }
 
+#if NCNN_VULKAN
+static int test_deconvolution_bf16_col2im()
+{
+    ncnn::Mat a(3, 1, 8);
+    a.fill(1.f);
+
+    // odd width gives different bf16 and fp32 column strides for both pack4 and pack1
+    for (int outch = 4; outch <= 5; outch++)
+    {
+        ncnn::ParamDict pd;
+        pd.set(0, outch);
+        pd.set(1, 2);
+        pd.set(11, 1);
+        pd.set(6, outch * 8 * 2);
+
+        // the overlapping columns sum to 512.5 - 512
+        std::vector<ncnn::Mat> weights(2);
+        weights[0].create(outch * 8 * 2);
+        for (int i = 0; i < outch * 8; i++)
+        {
+            weights[0][i * 2] = i % 8 == 0 ? 64.5f : 64.f;
+            weights[0][i * 2 + 1] = -64.f;
+        }
+
+        if (test_layer("Deconvolution", pd, weights, a, 0.001f, TEST_LAYER_DISABLE_CPU_TESTING) != 0)
+            return -1;
+
+        // non-overlapping columns still need the bias before rounding
+        pd.set(3, 2);
+        pd.set(5, 1);
+        weights[1].create(outch);
+        weights[1].fill(-512.f);
+        if (test_layer("Deconvolution", pd, weights, a, 0.001f, TEST_LAYER_DISABLE_CPU_TESTING) != 0)
+            return -1;
+
+        // apply hardswish to -3 + 1/256 before rounding
+        pd.set(5, 0);
+        pd.set(9, 6);
+        ncnn::Mat activation_params(2);
+        activation_params[0] = 1.f / 6;
+        activation_params[1] = 0.5f;
+        pd.set(10, activation_params);
+        weights[0].fill(-0.375f);
+        for (int i = 0; i < outch; i++)
+            weights[0][i * 8 * 2] += 1.f / 256;
+
+        if (test_layer("Deconvolution", pd, weights, a, 0.00001f, TEST_LAYER_DISABLE_CPU_TESTING) != 0)
+            return -1;
+    }
+
+    return 0;
+}
+#endif // NCNN_VULKAN
+
 static int test_deconvolution_activation_params_text()
 {
 #if NCNN_STRING
@@ -598,6 +652,9 @@ int main()
            || test_deconvolution_0()
            || test_deconvolution_1()
            || test_deconvolution_nonoverlap()
+#if NCNN_VULKAN
+           || test_deconvolution_bf16_col2im()
+#endif // NCNN_VULKAN
            || test_deconvolution_activation_params_text()
 #if NCNN_VALIDATION
            || test_deconvolution_load_param()
