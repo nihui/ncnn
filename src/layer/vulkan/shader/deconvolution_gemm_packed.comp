@@ -9,8 +9,10 @@ layout(constant_id = 0) const int maxk = 1;
 layout(constant_id = 1) const int elempack = 1;
 layout(constant_id = 2) const int out_elempack = 1;
 layout(constant_id = 3) const int output_elemtype = 0;
+layout(constant_id = 4) const int bias_term = 0;
+layout(constant_id = 5) const int activation_type = 0;
 
-#define shape_constant_id_offset 4
+#define shape_constant_id_offset 6
 layout(constant_id = shape_constant_id_offset + 0) const int w = 0;
 layout(constant_id = shape_constant_id_offset + 1) const int h = 0;
 layout(constant_id = shape_constant_id_offset + 2) const int c = 0;
@@ -31,6 +33,7 @@ layout(binding = 4) readonly buffer weight_blob { sfpvec4 weight_data[]; };
 
 #if NCNN_bf16_storage || NCNN_bf16_packed
 layout(binding = 5) writeonly buffer col_blob_fp32 { vec4 col_blob_fp32_data[]; };
+layout(binding = 6) readonly buffer bias_blob { sfpvec4 bias_data[]; };
 #endif
 
 layout(push_constant) uniform parameter
@@ -270,6 +273,27 @@ void main()
             col_blob_fp32_data[gi / 4] = vec4(sum0.x, sum1.x, sum2.x, sum3.x);
         }
         return;
+    }
+
+    if (bias_term == 1)
+    {
+        const int q = gy / maxk * out_elempack;
+        afpvec4 bias = buffer_ld4(bias_data, q / 4);
+        if (out_elempack == 1)
+            bias = afpvec4(bias[q % 4]);
+
+        sum0 += bias;
+        sum1 += bias;
+        sum2 += bias;
+        sum3 += bias;
+    }
+
+    if (activation_type == 1)
+    {
+        sum0 = max(sum0, afpvec4(0.f));
+        sum1 = max(sum1, afpvec4(0.f));
+        sum2 = max(sum2, afpvec4(0.f));
+        sum3 = max(sum3, afpvec4(0.f));
     }
 #endif
 

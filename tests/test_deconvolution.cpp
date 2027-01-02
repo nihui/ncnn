@@ -370,15 +370,27 @@ static int test_deconvolution_bf16_col2im()
 
         // non-overlapping columns still need the bias before rounding
         pd.set(3, 2);
+        pd.set(13, 1);
         pd.set(5, 1);
         weights[1].create(outch);
         weights[1].fill(-512.f);
         if (test_layer("Deconvolution", pd, weights, a, 0.001f, TEST_LAYER_DISABLE_CPU_TESTING) != 0)
             return -1;
 
+        // output padding contains relu(bias) while gemm adds the bias to each column
+        pd.set(9, 1);
+        pd.set(18, 1);
+        pd.set(19, 1);
+        for (int i = 1; i < outch; i++)
+            weights[1][i] = (float)i;
+        if (test_layer("Deconvolution", pd, weights, a, 0.001f, TEST_LAYER_DISABLE_CPU_TESTING) != 0)
+            return -1;
+
         // apply hardswish to -3 + 1/256 before rounding
         pd.set(5, 0);
         pd.set(9, 6);
+        pd.set(18, 0);
+        pd.set(19, 0);
         ncnn::Mat activation_params(2);
         activation_params[0] = 1.f / 6;
         activation_params[1] = 0.5f;
@@ -391,7 +403,8 @@ static int test_deconvolution_bf16_col2im()
             return -1;
     }
 
-    return 0;
+    // crop the direct 1x1s1 gemm output
+    return test_deconvolution(5, 3, 8, 8, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1);
 }
 #endif // NCNN_VULKAN
 

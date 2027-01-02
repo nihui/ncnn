@@ -56,6 +56,32 @@ void main()
     if (gx >= psc(outw) || gy >= psc(outh) || gz >= outc)
         return;
 
+#if NCNN_bf16_storage || NCNN_bf16_packed
+    if (input_elemtype == 0)
+    {
+        // non-overlapping columns already include bias and relu
+        const int gi = gz * psc(outcstep) + gy * psc(outw) + gx;
+        const int sx = gx / kernel_w;
+        const int sy = gy / kernel_h;
+        if (sx < psc(w) && sy < psc(h))
+        {
+            const int maxk = kernel_w * kernel_h;
+            const int k = gy % kernel_h * kernel_w + gx % kernel_w;
+            const int ci = (gz * maxk + k) * psc(cstep) + sy * psc(w) + sx;
+            buffer_cp4(top_blob_data, gi, col_blob_data, ci);
+        }
+        else
+        {
+            // output padding
+            afpvec4 v = bias_term == 1 ? buffer_ld4(bias_data, gz) : afpvec4(0.f);
+            if (activation_type == 1)
+                v = max(v, afpvec4(0.f));
+            buffer_st4(top_blob_data, gi, v);
+        }
+        return;
+    }
+#endif
+
     afpvec4 sum;
 
     if (bias_term == 1)
@@ -93,7 +119,7 @@ void main()
                 const int gi = (gz * maxk + h_k * kernel_w + w_k) * psc(cstep) + sy * psc(w) + sx;
 
 #if NCNN_bf16_storage || NCNN_bf16_packed
-                sum += input_elemtype == 1 ? col_blob_fp32_data[gi] : buffer_ld4(col_blob_data, gi);
+                sum += col_blob_fp32_data[gi];
 #else
                 sum += buffer_ld4(col_blob_data, gi);
 #endif

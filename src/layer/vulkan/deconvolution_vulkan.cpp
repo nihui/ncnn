@@ -54,13 +54,13 @@ int Deconvolution_vulkan::create_pipeline(const Option& opt)
     const Mat& shape = bottom_shapes.empty() ? Mat() : bottom_shapes[0];
     const Mat& out_shape = top_shapes.empty() ? Mat() : top_shapes[0];
 
-    const int kernel_extent_w = dilation_w * (kernel_w - 1) + 1;
-    const int kernel_extent_h = dilation_h * (kernel_h - 1) + 1;
-
     // the shape before unpadding
     Mat out_shape_bordered;
     if (shape.dims != 0 && out_shape.dims != 0)
     {
+        const int kernel_extent_w = dilation_w * (kernel_w - 1) + 1;
+        const int kernel_extent_h = dilation_h * (kernel_h - 1) + 1;
+
         int outw = (shape.w - 1) * stride_w + kernel_extent_w + output_pad_right;
         int outh = (shape.h - 1) * stride_h + kernel_extent_h + output_pad_bottom;
 
@@ -114,9 +114,11 @@ int Deconvolution_vulkan::create_pipeline(const Option& opt)
     if (opt.use_sgemm_convolution && num_input >= 8 && maxk * num_output >= 8)
     {
         const bool use_bf16 = opt.use_bf16_storage || opt.use_bf16_packed;
+        const bool nonoverlap = dilation_w == 1 && dilation_h == 1 && stride_w == kernel_w && stride_h == kernel_h;
+        const bool gemm_output_bf16 = use_bf16 && nonoverlap && (activation_type == 0 || activation_type == 1);
+        const bool direct = gemm_output_bf16 && maxk == 1 && output_pad_right == 0 && output_pad_bottom == 0;
 
-        // round to bf16 only after accumulation, bias and activation
-        col_elemtype = use_bf16 && (kernel_extent_w > stride_w || kernel_extent_h > stride_h || bias_term || activation_type) ? 1 : 0;
+        col_elemtype = use_bf16 && !gemm_output_bf16 ? 1 : 0;
 
         Mat out_shape_col;
         if (shape.dims != 0 && out_shape.dims != 0)
@@ -483,18 +485,20 @@ int Deconvolution_vulkan::create_pipeline(const Option& opt)
 
             const int c_packed = num_input_packed / 4;
 
-            std::vector<vk_specialization_type> specializations(4 + 7);
+            std::vector<vk_specialization_type> specializations(6 + 7);
             specializations[0].i = maxk;
             specializations[1].i = elempack;
             specializations[2].i = out_elempack;
             specializations[3].i = col_elemtype;
-            specializations[4 + 0].i = shape.w;
-            specializations[4 + 1].i = shape.h;
-            specializations[4 + 2].i = shape.dims != 0 ? c_packed : 0;
-            specializations[4 + 3].i = shape.cstep;
-            specializations[4 + 4].i = out_shape_col.cstep;
-            specializations[4 + 5].i = out_shape_col.c;
-            specializations[4 + 6].i = num_input;
+            specializations[4].i = gemm_output_bf16 && bias_term;
+            specializations[5].i = gemm_output_bf16 ? activation_type : 0;
+            specializations[6 + 0].i = shape.w;
+            specializations[6 + 1].i = shape.h;
+            specializations[6 + 2].i = shape.dims != 0 ? c_packed : 0;
+            specializations[6 + 3].i = shape.cstep;
+            specializations[6 + 4].i = out_shape_col.cstep;
+            specializations[6 + 5].i = out_shape_col.c;
+            specializations[6 + 6].i = num_input;
 
             Mat local_size_xyz(8, std::min(4, num_output / out_elempack), 1, (void*)0);
             if (out_shape_col.dims != 0)
@@ -515,6 +519,7 @@ int Deconvolution_vulkan::create_pipeline(const Option& opt)
             pipeline_deconvolution_gemm->create(LayerShaderType::deconvolution_gemm_packed, opt, specializations);
         }
 
+        if (!direct)
         {
             std::vector<vk_specialization_type> specializations(12 + 6);
             specializations[0].i = kernel_w;
@@ -762,6 +767,17 @@ int Deconvolution_vulkan::forward(const VkMat& bottom_blob, VkMat& top_blob, VkC
     const int maxk = kernel_w * kernel_h;
 
     VkMat top_blob_bordered;
+    if (pad_left > 0 || pad_right > 0 || pad_top > 0 || pad_bottom > 0 || (output_w > 0 && output_h > 0))
+    {
+        top_blob_bordered.create(outw, outh, num_output / out_elempack, out_elemsize, out_elempack, opt.workspace_vkallocator);
+    }
+    else
+    {
+        top_blob_bordered.create(outw, outh, num_output / out_elempack, out_elemsize, out_elempack, opt.blob_vkallocator);
+    }
+    if (top_blob_bordered.empty())
+        return -100;
+
     if (opt.use_sgemm_convolution && num_input >= 8 && maxk * num_output >= 8)
     {
         const bool use_bf16 = opt.use_bf16_storage || opt.use_bf16_packed;
@@ -769,10 +785,18 @@ int Deconvolution_vulkan::forward(const VkMat& bottom_blob, VkMat& top_blob, VkC
         // gemm
         VkMat top_blob_col;
         {
-            size_t col_elemsize = col_elemtype == 1 ? 4u * out_elempack : out_elemsize;
-            top_blob_col.create(w * h, 1, maxk * num_output / out_elempack, col_elemsize, out_elempack, opt.workspace_vkallocator);
-            if (top_blob_col.empty())
-                return -100;
+            if (pipeline_deconvolution_col2im)
+            {
+                size_t col_elemsize = col_elemtype == 1 ? 4u * out_elempack : out_elemsize;
+                top_blob_col.create(w * h, 1, maxk * num_output / out_elempack, col_elemsize, out_elempack, opt.workspace_vkallocator);
+                if (top_blob_col.empty())
+                    return -100;
+            }
+            else
+            {
+                // 1x1s1
+                top_blob_col = top_blob_bordered;
+            }
 
             if (use_cooperative_matrix)
             {
@@ -802,14 +826,17 @@ int Deconvolution_vulkan::forward(const VkMat& bottom_blob, VkMat& top_blob, VkC
             {
                 const int num_input_packed = (num_input + 3) / 4 * 4;
 
-                std::vector<VkMat> bindings(use_bf16 ? 6 : 5);
+                std::vector<VkMat> bindings(use_bf16 ? 7 : 5);
                 bindings[0] = bottom_blob;
                 bindings[1] = top_blob_col;
                 bindings[2] = bottom_blob;
                 bindings[3] = top_blob_col;
                 bindings[4] = weight_data_gpu;
                 if (use_bf16)
+                {
                     bindings[5] = top_blob_col;
+                    bindings[6] = bias_data_gpu;
+                }
 
                 std::vector<vk_constant_type> constants(7);
                 constants[0].i = bottom_blob.w;
@@ -830,18 +857,8 @@ int Deconvolution_vulkan::forward(const VkMat& bottom_blob, VkMat& top_blob, VkC
         }
 
         // col2im
+        if (pipeline_deconvolution_col2im)
         {
-            if (pad_left > 0 || pad_right > 0 || pad_top > 0 || pad_bottom > 0 || (output_w > 0 && output_h > 0))
-            {
-                top_blob_bordered.create(outw, outh, num_output / out_elempack, out_elemsize, out_elempack, opt.workspace_vkallocator);
-            }
-            else
-            {
-                top_blob_bordered.create(outw, outh, num_output / out_elempack, out_elemsize, out_elempack, opt.blob_vkallocator);
-            }
-            if (top_blob_bordered.empty())
-                return -100;
-
             std::vector<VkMat> bindings(use_bf16 ? 4 : 3);
             bindings[0] = top_blob_col;
             bindings[1] = top_blob_bordered;
@@ -865,17 +882,6 @@ int Deconvolution_vulkan::forward(const VkMat& bottom_blob, VkMat& top_blob, VkC
         // for the unified shader, outc and outcstep are in pack4 units
         const int num_output_packed = (num_output + 3) / 4 * 4;
         const int outc_pack4 = num_output_packed / 4;
-
-        if (pad_left > 0 || pad_right > 0 || pad_top > 0 || pad_bottom > 0 || (output_w > 0 && output_h > 0))
-        {
-            top_blob_bordered.create(outw, outh, num_output / out_elempack, out_elemsize, out_elempack, opt.workspace_vkallocator);
-        }
-        else
-        {
-            top_blob_bordered.create(outw, outh, num_output / out_elempack, out_elemsize, out_elempack, opt.blob_vkallocator);
-        }
-        if (top_blob_bordered.empty())
-            return -100;
 
         std::vector<VkMat> bindings(6);
         bindings[0] = bottom_blob;
