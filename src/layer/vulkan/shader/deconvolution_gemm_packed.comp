@@ -5,11 +5,12 @@
 
 #define LOCAL_MEMORY_UNROLL_INCH 8
 
-layout(constant_id = 0) const int fp32_col = 0;
+layout(constant_id = 0) const int maxk = 1;
 layout(constant_id = 1) const int elempack = 1;
 layout(constant_id = 2) const int out_elempack = 1;
+layout(constant_id = 3) const int output_elemtype = 0;
 
-#define shape_constant_id_offset 3
+#define shape_constant_id_offset 4
 layout(constant_id = shape_constant_id_offset + 0) const int w = 0;
 layout(constant_id = shape_constant_id_offset + 1) const int h = 0;
 layout(constant_id = shape_constant_id_offset + 2) const int c = 0;
@@ -254,7 +255,7 @@ void main()
     const int gi = gy * psc(outcstep) + gx;
 
 #if NCNN_bf16_storage || NCNN_bf16_packed
-    if (fp32_col == 1)
+    if (output_elemtype == 1)
     {
         if (out_elempack == 4)
         {

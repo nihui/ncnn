@@ -21,7 +21,7 @@ Deconvolution_vulkan::Deconvolution_vulkan()
     pipeline_deconvolution_gemm = 0;
     pipeline_deconvolution_col2im = 0;
 
-    use_fp32_col = false;
+    col_elemtype = 0;
     use_cooperative_matrix = false;
     coopmat_M = 0;
     coopmat_N = 0;
@@ -116,12 +116,12 @@ int Deconvolution_vulkan::create_pipeline(const Option& opt)
         const bool use_bf16 = opt.use_bf16_storage || opt.use_bf16_packed;
 
         // round to bf16 only after accumulation, bias and activation
-        use_fp32_col = use_bf16 && (kernel_extent_w > stride_w || kernel_extent_h > stride_h || bias_term || activation_type);
+        col_elemtype = use_bf16 && (kernel_extent_w > stride_w || kernel_extent_h > stride_h || bias_term || activation_type) ? 1 : 0;
 
         Mat out_shape_col;
         if (shape.dims != 0 && out_shape.dims != 0)
         {
-            size_t col_elemsize = use_fp32_col ? 4u * out_elempack : out_shape.elemsize;
+            size_t col_elemsize = col_elemtype == 1 ? 4u * out_elempack : out_shape.elemsize;
             out_shape_col = Mat(shape.w * shape.h, 1, maxk * out_shape.c, (void*)0, col_elemsize, out_elempack);
         }
 
@@ -483,17 +483,18 @@ int Deconvolution_vulkan::create_pipeline(const Option& opt)
 
             const int c_packed = num_input_packed / 4;
 
-            std::vector<vk_specialization_type> specializations(3 + 7);
-            specializations[0].i = use_fp32_col;
+            std::vector<vk_specialization_type> specializations(4 + 7);
+            specializations[0].i = maxk;
             specializations[1].i = elempack;
             specializations[2].i = out_elempack;
-            specializations[3 + 0].i = shape.w;
-            specializations[3 + 1].i = shape.h;
-            specializations[3 + 2].i = shape.dims != 0 ? c_packed : 0;
-            specializations[3 + 3].i = shape.cstep;
-            specializations[3 + 4].i = out_shape_col.cstep;
-            specializations[3 + 5].i = out_shape_col.c;
-            specializations[3 + 6].i = num_input;
+            specializations[3].i = col_elemtype;
+            specializations[4 + 0].i = shape.w;
+            specializations[4 + 1].i = shape.h;
+            specializations[4 + 2].i = shape.dims != 0 ? c_packed : 0;
+            specializations[4 + 3].i = shape.cstep;
+            specializations[4 + 4].i = out_shape_col.cstep;
+            specializations[4 + 5].i = out_shape_col.c;
+            specializations[4 + 6].i = num_input;
 
             Mat local_size_xyz(8, std::min(4, num_output / out_elempack), 1, (void*)0);
             if (out_shape_col.dims != 0)
@@ -527,7 +528,7 @@ int Deconvolution_vulkan::create_pipeline(const Option& opt)
             specializations[8].f = activation_params.w >= 1 ? activation_params[0] : 0.f;
             specializations[9].f = activation_params.w == 2 ? activation_params[1] : 0.f;
             specializations[10].i = num_output / out_elempack;
-            specializations[11].i = use_fp32_col;
+            specializations[11].i = col_elemtype;
             specializations[12 + 0].i = shape.w;
             specializations[12 + 1].i = shape.h;
             specializations[12 + 2].i = out_shape_col.cstep;
@@ -687,7 +688,7 @@ int Deconvolution_vulkan::destroy_pipeline(const Option& opt)
     delete pipeline_deconvolution_col2im;
     pipeline_deconvolution_col2im = 0;
 
-    use_fp32_col = false;
+    col_elemtype = 0;
     use_cooperative_matrix = false;
     coopmat_M = 0;
     coopmat_N = 0;
@@ -768,7 +769,7 @@ int Deconvolution_vulkan::forward(const VkMat& bottom_blob, VkMat& top_blob, VkC
         // gemm
         VkMat top_blob_col;
         {
-            size_t col_elemsize = use_fp32_col ? 4u * out_elempack : out_elemsize;
+            size_t col_elemsize = col_elemtype == 1 ? 4u * out_elempack : out_elemsize;
             top_blob_col.create(w * h, 1, maxk * num_output / out_elempack, col_elemsize, out_elempack, opt.workspace_vkallocator);
             if (top_blob_col.empty())
                 return -100;

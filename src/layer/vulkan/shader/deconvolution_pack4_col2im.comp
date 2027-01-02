@@ -17,7 +17,7 @@ layout(constant_id = 7) const int activation_type = 0;
 layout(constant_id = 8) const float activation_param_0 = 0;
 layout(constant_id = 9) const float activation_param_1 = 0;
 layout(constant_id = 10) const int outc = 0;
-layout(constant_id = 11) const int fp32_col = 0;
+layout(constant_id = 11) const int input_elemtype = 0;
 
 #define shape_constant_id_offset 12
 layout(constant_id = shape_constant_id_offset + 0) const int w = 0;
@@ -93,7 +93,7 @@ void main()
                 const int gi = (gz * maxk + h_k * kernel_w + w_k) * psc(cstep) + sy * psc(w) + sx;
 
 #if NCNN_bf16_storage || NCNN_bf16_packed
-                sum += fp32_col == 1 ? col_blob_fp32_data[gi] : buffer_ld4(col_blob_data, gi);
+                sum += input_elemtype == 1 ? col_blob_fp32_data[gi] : buffer_ld4(col_blob_data, gi);
 #else
                 sum += buffer_ld4(col_blob_data, gi);
 #endif

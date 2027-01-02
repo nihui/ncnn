@@ -37,7 +37,7 @@ public:
     Pipeline* pipeline_deconvolution_gemm;
     Pipeline* pipeline_deconvolution_col2im;
 
-    bool use_fp32_col;
+    int col_elemtype; // 0=auto 1=fp32
 
     // cooperative matrix
     bool use_cooperative_matrix;
